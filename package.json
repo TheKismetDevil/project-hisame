@@ -1,0 +1,21 @@
+{
+  "name": "hisame-live-collector",
+  "version": "1.0.0",
+  "description": "24x7 standalone Bilibili live-room collector based on @laplace.live/chat-sdk with WBI auth, atomic cookie refresh, and crowdsourced PR submission.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test test/*.test.mjs",
+    "import-creds": "node src/import-credentials.mjs",
+    "submit-pr": "node src/pr-submitter.mjs",
+    "replay": "node src/replay.mjs"
+  },
+  "dependencies": {
+    "@laplace.live/chat-sdk": "1.0.1",
+    "@laplace.live/ws": "8.2.0"
+  }
+}

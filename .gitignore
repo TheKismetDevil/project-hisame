@@ -1,0 +1,11 @@
+node_modules/
+data/
+data-*/
+credentials/
+credentials.json
+.env
+.env.local
+*.cred.tmp*
+*.log
+npm-debug.log*
+.DS_Store

@@ -1,0 +1,13 @@
+node_modules/
+data/
+data-*/
+credentials/
+credentials.json
+.env
+.env.local
+*.cred.tmp*
+test/
+data-repo-template/
+pull.ps1
+README.md
+.git/
