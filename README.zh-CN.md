@@ -10,18 +10,18 @@
 
 强烈建议将 **采集器代码仓库** 与 **公开数据接收仓库** 拆分为两个独立的 GitHub 仓库托管：
 
-- **仓库 1 — 采集器代码仓（如 `<your-org>/hisame-live-collector`，可设为私有或公开）**
+- **仓库 1 — 采集器代码仓（[`TheKismetDevil/project-hisame`](https://github.com/TheKismetDevil/project-hisame)，可设为私有或公开）**
   - 来源：本目录 [`collector/`](./)（含 `src/`、`Dockerfile`、`docker-compose.yml`、`ecosystem.config.cjs`、`package.json`、`package-lock.json`、`test/`、`.env.example`）。
   - 作用：存放部署代码、PM2/Docker 运行配置与测试；Linux VPS 部署后只需 `git pull && npm ci --omit=dev && pm2 restart hisame-collector`（或 Docker 重新构建）即可更新程序。
-  - 注意：`credentials/`、`data/`、`.env` 已被 `.gitignore` 严格忽略，**切勿取消忽略或提交 Cookie / Token**。
-- **仓库 2 — 公开数据接收仓（如 `<your-org>/hisame-live-captures`，建议公开）**
+  - 注意：`credentials/`、`data/`、`.env` 已被 `.gitignore` 严格忽略，**切勿取消忽略或提交 Cookie / Token / 真实 PAT**。
+- **仓库 2 — 公开数据接收仓（[`TheKismetDevil/project-hisame-assets`](https://github.com/TheKismetDevil/project-hisame-assets)，公开）**
   - 来源：由 [`data-repo-template/`](./data-repo-template) 初始化。
   - 作用：**仅**存放各采集节点封场上传的合规数据包（`captures/YYYY-MM/YYYYMMDD-HHMM/<recorder_id>/{laplace_events.jsonl.gz,online_series.jsonl.gz,session_meta.json}`），内置 [`.github/workflows/validate-pr.yml`](./data-repo-template/.github/workflows/validate-pr.yml) 与 [`scripts/validate-pr.mjs`](./data-repo-template/scripts/validate-pr.mjs) 自动审包。
   - 分仓原因：代码仓与流式数据包隔离可避免仓库体积膨胀，让 CI 路径白名单保持最小化，社区贡献者只需 Fork/PR 数据仓而无需触碰部署代码。
 
 ### 1.1 首次初始化两个 GitHub 仓库
 
-在 GitHub 网页端分别新建空仓库 `hisame-live-collector` 与 `hisame-live-captures`（不勾选自动创建 README/License），然后分别初始化推送：
+在 GitHub 网页端确认已有两个仓库 `project-hisame` 与 `project-hisame-assets`，分别以主分支 `main` 推送初始内容（注：`main` 均为各自仓库的默认分支）：
 
 ```bash
 # 1) 推送仓库 1：采集器代码仓（主分支 main）
@@ -29,7 +29,7 @@ cd collector
 git init -b main
 git add .
 git commit -m "feat: initial hisame-live-collector"
-git remote add origin https://github.com/<your-org>/hisame-live-collector.git
+git remote add origin https://github.com/TheKismetDevil/project-hisame.git
 git push -u origin main
 
 # 2) 推送仓库 2：公开数据接收仓（主分支 main）
@@ -37,13 +37,13 @@ cd data-repo-template
 git init -b main
 git add .
 git commit -m "chore: initialize crowdsourced capture repository template"
-git remote add origin https://github.com/<your-org>/hisame-live-captures.git
+git remote add origin https://github.com/TheKismetDevil/project-hisame-assets.git
 git push -u origin main
 ```
 
 ### 1.2 为公开数据仓配置 `main` 分支保护（强烈建议）
 
-进入 GitHub **公开数据仓 `hisame-live-captures` -> `Settings` -> `Branches`（或 `Rules` -> `Rulesets`）**，对 `main` 分支启用以下保护规则：
+进入 GitHub **公开数据仓 `TheKismetDevil/project-hisame-assets` -> `Settings` -> `Branches`（或 `Rules` -> `Rulesets`）**，对 `main` 分支启用以下保护规则：
 
 1. **Require a pull request before merging**：禁止直接向 `main` 推送提交，所有数据包必须通过 PR 合入。
 2. **Require status checks to pass**：勾选必需状态检查 **`validate`**（对应 `.github/workflows/validate-pr.yml` 中的 Job；该工作流使用 `pull_request_target` + 仅 `contents: read` 权限，强制从基线 `base.sha` 加载审包脚本并校验 PR `head.sha`，防止外部 PR 篡改审核规则或注入参数）。
@@ -59,51 +59,52 @@ git push -u origin main
 
 根据你的维护权限，在 `.env` 中选择以下任一模式配置：
 
-#### 模式 A：同仓分支模式（自己部署自采、单人维护最简单）
+#### 模式 A：同仓分支模式（仓库维护者自采最简单）
 
-适用于你本人同时拥有数据仓写入权限的场景（无需额外 Fork 一个仓库）：
+适用于你本人（`TheKismetDevil`）或拥有数据仓写入权限的维护者：
 
-1. 在 GitHub 生成 Fine-grained PAT（仅授予数据仓 `hisame-live-captures` 仓库权限）：
+1. 在 GitHub 生成 Fine-grained PAT（仅授予数据仓 `TheKismetDevil/project-hisame-assets` 权限）：
    - `Contents`: **Read and write**
    - `Pull requests`: **Read and write**
+   - ⚠️ **安全提示**：PAT **只能写在本地未入库的 `.env` 文件中**，切勿写入 `.env.example`、README 或提交到 Git，否则 GitHub Secret Scanning 会自动吊销令牌。
 2. 在 VPS 的 `.env` 中把上下游配置为同一个仓库：
    ```env
    GITHUB_PR_ENABLED=true
-   GITHUB_UPSTREAM_REPO=<your-org>/hisame-live-captures
-   GITHUB_FORK_REPO=<your-org>/hisame-live-captures
+   GITHUB_UPSTREAM_REPO=TheKismetDevil/project-hisame-assets
+   GITHUB_FORK_REPO=TheKismetDevil/project-hisame-assets
    GITHUB_BASE_BRANCH=main
    GITHUB_TOKEN=<your_fine_grained_pat>
    ```
 3. **自动运行流程**：下播封场 -> 采集器拉取 `upstream@main` 最新 commit -> 在同一仓库新建分支 `capture/20261203-2100-vps-main` 并原子写入 3 个封场文件 -> 自动创建从 `capture/20261203-2100-vps-main` 到 `main` 的 PR -> 触发 `validate` 自动检查。
 4. **你需要做的人工操作**：在 GitHub PR 页面确认 `validate` 绿勾后点击 **Merge pull request**（合并并删除 `capture/...` 分支）；本地 Windows 更新归档时 `git pull --ff-only` 即可拿到新场次。
 
-#### 模式 B：Fork + PR 双仓跨分支模式（多人众包贡献 / 权限隔离推荐）
+#### 模式 B：Fork + PR 双仓跨分支模式（其他协作者 / 多人众包推荐）
 
-适用于邀请其他维护者或用独立 Bot 账号提交数据、不直接开放数据主仓写权限的场景：
+适用于其他用户协助采集、或使用独立 Bot 账号贡献数据的场景（各自用自己的 Fork 仓与自己的 PAT，互不暴露主仓写权限）：
 
-1. 使用采集节点对应的 GitHub 账号先在网页端 **Fork** `<your-org>/hisame-live-captures` -> 得到 `<fork-owner>/hisame-live-captures`。
-2. 为该 Bot / 节点账号创建 Fine-grained PAT，仅授予 **Fork 仓库 `<fork-owner>/hisame-live-captures`** 的：
+1. 在 GitHub 网页端 **Fork** [`TheKismetDevil/project-hisame-assets`](https://github.com/TheKismetDevil/project-hisame-assets) -> 得到 `<your-github-username>/project-hisame-assets`。
+2. 在自己的 GitHub 账号下创建 Fine-grained PAT，仅授予 **自己的 Fork 仓 `<your-github-username>/project-hisame-assets`** 的：
    - `Contents`: **Read and write**
    - `Pull requests`: **Read and write**
-   > 注：跨 Fork 向公共上游仓提 PR 时，上游主仓只需允许公共 PR 即可，PAT 对上游主仓不需要写权限（读取上游 `main` 引用信息、并在上面发起 PR）。
-3. 在采集节点的 `.env` 中区分上下游：
+   > 注：跨 Fork 向公共上游仓提 PR 时，PAT 对上游仓 `TheKismetDevil/project-hisame-assets` 不需要写权限。
+3. 在采集节点的 `.env` 中设置唯一的 `RECORDER_ID` 并填入你自己的 Fork 仓与 PAT：
    ```env
    RECORDER_ID=vps-node-2
    GITHUB_PR_ENABLED=true
-   GITHUB_UPSTREAM_REPO=<your-org>/hisame-live-captures
-   GITHUB_FORK_REPO=<fork-owner>/hisame-live-captures
+   GITHUB_UPSTREAM_REPO=TheKismetDevil/project-hisame-assets
+   GITHUB_FORK_REPO=<your-github-username>/project-hisame-assets
    GITHUB_BASE_BRANCH=main
-   GITHUB_TOKEN=<fork_owner_fine_grained_pat>
+   GITHUB_TOKEN=<your_own_fine_grained_pat>
    ```
 4. **自动运行流程**：
-   - 采集器先调用 Fork 的 `/merge-upstream` 将 `<fork-owner>/hisame-live-captures@main` 与上游 `main` 对齐（若发现合并冲突会抛出 `PrForkConflictError` 并中止，等待人工解决）；
+   - 采集器先调用 Fork 的 `/merge-upstream` 将 `<your-github-username>/project-hisame-assets@main` 与上游 `main` 对齐（若发现合并冲突会抛出 `PrForkConflictError` 并中止，等待人工解决）；
    - 从上游 `main` 的树结构建立原子提交到 Fork 的 **`capture/<YYYYMMDD-HHMM>-<recorder_id>`** 分支；
-   - 向 `<your-org>/hisame-live-captures` 发起跨仓 PR（`head: <fork-owner>:capture/...` -> `base: main`）；
+   - 向 `TheKismetDevil/project-hisame-assets` 发起跨仓 PR（`head: <your-github-username>:capture/...` -> `base: main`）；
    - 若同一场次重试上传内容完全一致会跳过重复 commit；若检测到分支被他人修改了前缀外文件（`PrBranchConflictError`）或分叉落后，拒绝覆盖并保留现场。
 5. **维护者日常操作**：上游仓管理员审核 PR 确认无异常后点击 **Merge pull request** 合并入 `main`。
 
 > [!TIP]
-> **关于代码仓本身（`hisame-live-collector`）的分支**：平时只需维护单分支 `main` 即可；如需改动采集器功能，可临时切 `feat/...` 分支测试通过后合回 `main`，再到 VPS 上 `git pull && pm2 restart hisame-collector`。
+> **关于代码仓本身（`TheKismetDevil/project-hisame`）的分支**：平时只需维护单分支 `main` 即可；如需改动采集器功能，可临时切 `feat/...` 分支测试通过后合回 `main`，再到 VPS 上 `git pull && pm2 restart hisame-collector`。
 
 ---
 
@@ -189,10 +190,10 @@ DATA_DIR=./data                  # 若使用 Docker Compose 则改为 /app/data
 CREDENTIALS_FILE=./credentials/credentials.json
 SEAL_ON_EXIT=false
 GITHUB_PR_ENABLED=true
-GITHUB_UPSTREAM_REPO=<your-org>/hisame-live-captures
-GITHUB_FORK_REPO=<your-org-or-fork>/hisame-live-captures
+GITHUB_UPSTREAM_REPO=TheKismetDevil/project-hisame-assets
+GITHUB_FORK_REPO=<your-github-username>/project-hisame-assets   # 仓库维护者可直接填 TheKismetDevil/project-hisame-assets
 GITHUB_BASE_BRANCH=main
-GITHUB_TOKEN=<your_fine_grained_pat>
+GITHUB_TOKEN=<your_fine_grained_pat>   # 仅填入本地 .env（已 .gitignore），切勿提交到 Git！
 ```
 
 ---
@@ -210,7 +211,7 @@ GITHUB_TOKEN=<your_fine_grained_pat>
    ```
 2. 拉取采集器代码仓并完成初始化：
    ```bash
-   git clone https://github.com/<your-org>/hisame-live-collector.git /opt/hisame-collector
+   git clone https://github.com/TheKismetDevil/project-hisame.git /opt/hisame-collector
    cd /opt/hisame-collector
    npm ci --omit=dev
    mkdir -p data credentials
@@ -288,9 +289,9 @@ GITHUB_TOKEN=<your_fine_grained_pat>
    ```
 2. 首次克隆公开数据仓到 `media_cache/self_capture`：
    ```powershell
-   .\collector\pull.ps1 -RemoteUrl https://github.com/<your-org>/hisame-live-captures.git
+   .\collector\pull.ps1 -RemoteUrl https://github.com/TheKismetDevil/project-hisame-assets.git
    # 如需走本地代理，可追加：
-   # .\collector\pull.ps1 -RemoteUrl https://github.com/<your-org>/hisame-live-captures.git -Proxy http://127.0.0.1:<proxy-port>
+   # .\collector\pull.ps1 -RemoteUrl https://github.com/TheKismetDevil/project-hisame-assets.git -Proxy http://127.0.0.1:<proxy-port>
    ```
 3. 日常增量更新归档时，运行 `python pipeline/update.py` 会自动先对 `media_cache/self_capture` 执行 `git pull --ff-only`，再由 `01_sync_sessions.py` -> `02_fetch_danmu.py` -> `02b_reconcile_danmu.py` 完成对账补洞与离线营收边界裁决。
 4. 若尚未配置 GitHub PR 仓，也可用 rsync 直接从 VPS 单节点增量拉取测试：

@@ -42,7 +42,7 @@ if ($Proxy) {
 
 if (-not (Test-Path (Join-Path $TargetDir ".git"))) {
     if (-not $RemoteUrl) {
-        throw "Target $TargetDir is not a git repo yet. Pass -RemoteUrl https://github.com/<org>/hisame-live-captures.git to clone it first."
+        throw "Target $TargetDir is not a git repo yet. Pass -RemoteUrl https://github.com/TheKismetDevil/project-hisame-assets.git to clone it first."
     }
     $parentDir = Split-Path -Parent $TargetDir
     if ($parentDir) {
