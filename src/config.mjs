@@ -58,6 +58,14 @@ function parseBoundedInt(val, fallback, minVal, maxVal) {
   return Math.max(minVal, Math.min(maxVal, n));
 }
 
+function parseCsvList(val) {
+  if (val === undefined || val === null || val === "") return [];
+  return String(val)
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0);
+}
+
 export function loadCollectorConfig({ baseDir = process.cwd(), envFile = null, env = null } = {}) {
   const resolvedBase = path.resolve(baseDir);
   const mergedEnv = env ? { ...env } : { ...process.env };
@@ -144,6 +152,15 @@ export function loadCollectorConfig({ baseDir = process.cwd(), envFile = null, e
   const isTestMode =
     roomId !== DEFAULT_ROOM_ID || streamerUidMode === "auto" || !githubPr.enabled;
 
+  const wsPreferredHosts = parseCsvList(mergedEnv.WS_PREFERRED_HOSTS);
+  const wsAvoidHosts = parseCsvList(mergedEnv.WS_AVOID_HOSTS);
+  const wsDiagnosticLogSec =
+    String(mergedEnv.WS_DIAGNOSTIC_LOG_SEC ?? "").trim() === "0"
+      ? 0
+      : parseBoundedInt(mergedEnv.WS_DIAGNOSTIC_LOG_SEC, 60, 15, 600);
+  const wsDualActive = parseBool(mergedEnv.WS_DUAL_ACTIVE, false);
+  const wsDualDedupWindowMs = parseBoundedInt(mergedEnv.WS_DUAL_DEDUP_WINDOW_MS, 30_000, 5000, 120_000);
+
   return {
     baseDir: resolvedBase,
     roomId,
@@ -166,6 +183,11 @@ export function loadCollectorConfig({ baseDir = process.cwd(), envFile = null, e
     offlinePaidToNext,
     minMarginDurationSec,
     credWatchIntervalSec,
+    wsPreferredHosts,
+    wsAvoidHosts,
+    wsDiagnosticLogSec,
+    wsDualActive,
+    wsDualDedupWindowMs,
     httpApi,
     githubPr,
     isTestMode,

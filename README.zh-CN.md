@@ -271,6 +271,21 @@ GITHUB_TOKEN=<your_fine_grained_pat>   # 仅填入本地 .env（已 .gitignore�
   npm run replay -- --session ./data/sessions/2026-12/20261203-2100
   ```
 
+### 3.5 WebSocket 选点容错、双路并收实验与宝塔 VPS 联合排障
+
+- **动态节点健康管理（自动生效）**：每次断线重连严格避开刚断开的节点；遇到建连失败、进房存活 `< 90s` 或 `>= 15s` 零推送的故障节点会自动指数冷却 `5m -> 15m -> 30m`；建连阶段失败会直接复用同一次 `getDanmuInfo` 的 `token` 快速切到其余候选节点。
+- **可选环境变量**（详见 [`.env.example`](./.env.example)）：
+  - `WS_PREFERRED_HOSTS` / `WS_AVOID_HOSTS`：逗号分隔的域名软偏好/软避让（仅对健康未冷却节点生效，绝不强绑故障节点）。
+  - `WS_DIAGNOSTIC_LOG_SEC=60`：开播期间每 60 秒输出一次事件循环 `p99/max`、`fsync` 耗时、原始 WS 帧与心跳 RTT 摘要（设 `0` 可关闭）。
+  - `WS_DUAL_ACTIVE=false`（实验开关）：设为 `true` 时会同时连接主/备两个不同集群节点（如 `hw-sg-live-comet-*` 与 `broadcastlv`），并在 `WS_DUAL_DEDUP_WINDOW_MS=30000` 窗口内做多重集去重并收；只要任一连接存活即不产生会话 `gap`。
+- **宝塔面板 Node 部署下的宿主机 TCP 伴随观测**（只读脚本，不修改采集器核心逻辑）：
+  ```bash
+  cd /www/wwwroot/project-hisame   # 替换为你的 collector 目录
+  nohup bash scripts/watch-ws-tcp.sh > /tmp/tcp_probe.err 2>&1 &
+  ```
+  - 脚本会自动从 `./data/health.json` 读取主进程 PID 与 `ws.local_port`（以及 `ws.secondary.local_port`），每秒记录 `recv_q`、`send_q`、`rtt_ms`、`rto_ms`、`retrans`、`lastrcv_ms` 及每 10 秒宿主机 `iowait_pct`/`steal_pct` 到 `./data/diagnostics/tcp_probe.jsonl`（自带 `20 MB × 3` 滚动轮转）。
+  - 下播后用断连日志里的 `local_port` 与时间戳检索 `data/diagnostics/tcp_probe.jsonl`，即可一锤定音区分**跨境线路丢包/重传**与**本机事件循环/云盘 `fsync` 卡顿**。
+
 ---
 
 ## 4. Windows 本地归档同步与流水线联动

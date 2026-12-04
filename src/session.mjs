@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import zlib from "node:zlib";
 import { SDK_VERSION, WS_VERSION, parseRawCommand } from "./events.mjs";
 
@@ -447,6 +448,17 @@ export class SessionRecorder {
     this._anonWarned = false;
     this._lifecycleChain = Promise.resolve();
     this._stopped = false;
+    this._ioStats = {
+      flush_count: 0,
+      last_flush_ms: null,
+      max_flush_ms: 0,
+      slow_flush_count: 0,
+      last_slow_flush_at: null,
+    };
+  }
+
+  getIoStats() {
+    return { ...this._ioStats };
   }
 
   _enqueueLifecycle(fn) {
@@ -1724,10 +1736,26 @@ export class SessionRecorder {
 
   flush() {
     if (!this.active) return;
+    const t0 = performance.now();
     this.active.rawWriter.sync();
     this.active.lapWriter.sync();
     this.active.onlineWriter.sync();
     this._saveMeta();
+    const elapsedMs = Math.round((performance.now() - t0) * 100) / 100;
+    this._ioStats.flush_count += 1;
+    this._ioStats.last_flush_ms = elapsedMs;
+    if (elapsedMs > this._ioStats.max_flush_ms) {
+      this._ioStats.max_flush_ms = elapsedMs;
+    }
+    if (elapsedMs > 200) {
+      this._ioStats.slow_flush_count += 1;
+      this._ioStats.last_slow_flush_at = new Date(this.nowFn()).toISOString();
+      this.logger?.warn("Slow synchronous session flush detected.", {
+        flush_ms: elapsedMs,
+        raw_seq: this.active.seq,
+        raw_bytes: this.active.rawWriter.bytesWritten,
+      });
+    }
   }
 
   _saveMeta() {

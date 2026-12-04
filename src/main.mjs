@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { KeepLiveWS } from "@laplace.live/chat-sdk/ws";
@@ -14,8 +15,14 @@ import {
 } from "./bilibili.mjs";
 import { createLogger, loadCollectorConfig, redactSecrets } from "./config.mjs";
 import { CredentialManager, parseCredentialsInput } from "./credentials.mjs";
+import { HostSelector, getHostCluster } from "./host-selector.mjs";
 import { submitSessionPr } from "./pr-submitter.mjs";
 import { SessionRecorder, writeJsonAtomic } from "./session.mjs";
+import {
+  EventLoopObserver,
+  UndiciWsDiagnostics,
+  inspectBilibiliPacketHeader,
+} from "./telemetry.mjs";
 
 /**
  * Wraps `@laplace.live/chat-sdk/ws`'s `KeepLiveWS` while disabling KeepLive's
@@ -58,6 +65,17 @@ export class DataDirLock {
     this.instanceId = crypto.randomUUID();
     this.acquired = false;
     this.heartbeatTimer = null;
+    this.lastRenewMs = null;
+    this.maxRenewMs = 0;
+    this.slowRenewCount = 0;
+  }
+
+  getStats() {
+    return {
+      last_renew_ms: this.lastRenewMs,
+      max_renew_ms: this.maxRenewMs,
+      slow_renew_count: this.slowRenewCount,
+    };
   }
 
   _buildDoc() {
@@ -134,6 +152,8 @@ export class DataDirLock {
 
   renewLease() {
     if (!this.acquired || !fs.existsSync(this.lockPath)) return false;
+    const t0 = performance.now();
+    let didWrite = false;
     try {
       const doc = this._readLockDoc();
       if (!doc || doc.instance_id !== this.instanceId) {
@@ -146,12 +166,24 @@ export class DataDirLock {
         fs.ftruncateSync(fd, 0);
         fs.writeSync(fd, buf, 0, buf.length, 0);
         fs.fsyncSync(fd);
+        didWrite = true;
       } finally {
         fs.closeSync(fd);
       }
       return true;
     } catch {
       return false;
+    } finally {
+      if (didWrite) {
+        const elapsedMs = Math.round((performance.now() - t0) * 100) / 100;
+        this.lastRenewMs = elapsedMs;
+        if (elapsedMs > this.maxRenewMs) {
+          this.maxRenewMs = elapsedMs;
+        }
+        if (elapsedMs > 200) {
+          this.slowRenewCount += 1;
+        }
+      }
     }
   }
 
@@ -313,7 +345,18 @@ export function inspectBilibiliFrameWelcome(rawBuffer) {
  * Wraps the underlying WebSocket factory before `@laplace.live/ws` sees incoming `op=8` packets.
  * `@laplace.live/ws` blindly fires `"live"` on ANY `op=8`; this rejects non-zero auth codes!
  */
-export function wrapCreateWebSocketWithAuthCheck(baseCreateWs, { onAuthAccepted, onAuthRejected, onTransportClose, onTransportError } = {}) {
+export function wrapCreateWebSocketWithAuthCheck(
+  baseCreateWs,
+  {
+    onAuthAccepted,
+    onAuthRejected,
+    onTransportClose,
+    onTransportError,
+    onSendPacket,
+    onRawFrame,
+    nowFn = () => Date.now(),
+  } = {}
+) {
   return (address) => {
     const rawWs = baseCreateWs ? baseCreateWs(address) : new WebSocket(address);
     const proxy = new EventTarget();
@@ -329,7 +372,17 @@ export function wrapCreateWebSocketWithAuthCheck(baseCreateWs, { onAuthAccepted,
     Object.defineProperty(proxy, "address", { get: () => rawWs.address || address });
     Object.defineProperty(proxy, "_rawWs", { get: () => rawWs });
 
-    proxy.send = (data) => rawWs.send(data);
+    proxy.send = (data) => {
+      if (onSendPacket) {
+        try {
+          const hdr = inspectBilibiliPacketHeader(data);
+          onSendPacket({ ...hdr, tsMs: nowFn() });
+        } catch {
+          // telemetry errors must never interfere with WS send
+        }
+      }
+      rawWs.send(data);
+    };
     proxy.close = () => rawWs.close();
 
     rawWs.addEventListener("open", () => {
@@ -345,6 +398,14 @@ export function wrapCreateWebSocketWithAuthCheck(baseCreateWs, { onAuthAccepted,
     });
     rawWs.addEventListener("message", (e) => {
       if (rejected) return;
+      if (onRawFrame) {
+        try {
+          const hdr = inspectBilibiliPacketHeader(e.data);
+          onRawFrame({ ...hdr, tsMs: nowFn() });
+        } catch {
+          // telemetry errors must never interfere with WS decode
+        }
+      }
       try {
         const check = inspectBilibiliFrameWelcome(e.data);
         if (check.found) {
@@ -390,6 +451,9 @@ export function computePacketDedupSignature(cmd, payload) {
   if (cmd === "SEND_GIFT" || cmd === "SEND_GIFT_V2") {
     if (d.tid || d.batch_combo_id) return `${cmd}|${d.tid || d.batch_combo_id}`;
     return `${cmd}|${d.uid ?? ""}|${d.timestamp ?? ""}|${d.giftId ?? ""}|${d.num ?? ""}|${d.total_coin ?? ""}`;
+  }
+  if (cmd === "USER_TOAST_MSG_V2" && d.pb) {
+    return `${cmd}|pb:${d.pb}`;
   }
   if (cmd === "USER_TOAST_MSG" || cmd === "USER_TOAST_MSG_V2") {
     return `${cmd}|${d.toast_id ?? ""}|${d.uid ?? d.sender_uinfo?.uid ?? ""}|${d.start_time ?? d.guard_info?.start_time ?? ""}|${d.price ?? d.pay_info?.price ?? ""}`;
@@ -521,7 +585,17 @@ export class LiveCollectorDaemon {
       },
     });
 
-    this.dedupRing = new HandoffMultisetDedup(5000, nowFn);
+    this.dedupRing = new HandoffMultisetDedup(
+      config.wsDualActive ? config.wsDualDedupWindowMs : 5000,
+      nowFn
+    );
+    this.eventLoopObserver = new EventLoopObserver();
+    this.undiciDiag = new UndiciWsDiagnostics({ nowFn });
+    this.hostSelector = new HostSelector({
+      preferredHosts: config.wsPreferredHosts,
+      avoidHosts: config.wsAvoidHosts,
+      nowFn,
+    });
     this.adminServer =
       config.httpApi?.enabled
         ? new AdminHttpServer({
@@ -536,6 +610,20 @@ export class LiveCollectorDaemon {
     this.generationId = 0;
     this._nextGenSeq = 0;
     this.activeWs = null;
+    this.primaryConnected = false;
+    this.primaryAddress = null;
+    this.primaryTelemetry = null;
+    this._primaryDanmuBatch = null;
+
+    this.secondaryWs = null;
+    this.secondaryGenerationId = 0;
+    this.secondaryConnected = false;
+    this.secondaryAddress = null;
+    this.secondaryTelemetry = null;
+    this._secondaryDanmuBatch = null;
+    this.secondaryReconnectTimer = null;
+    this.secondaryBackoffAttempt = 0;
+
     this.wsConnected = false;
     this.lastWsHeartbeatAtMs = null;
     this.wsDisconnectedSinceMs = null;
@@ -550,11 +638,26 @@ export class LiveCollectorDaemon {
     this.cookieTimer = null;
     this.healthTimer = null;
     this.credWatchTimer = null;
+    this.diagTimer = null;
     this.hostIndex = 0;
     this.lastRoomInfo = null;
 
     this._opChain = Promise.resolve();
     this._sighupRegistered = false;
+  }
+
+  _ensureDiagnosticsStarted() {
+    this.eventLoopObserver.start();
+    this.undiciDiag.start();
+  }
+
+  _isAnyWsConnected() {
+    return this.primaryConnected || this.secondaryConnected;
+  }
+
+  _syncConnectedFlag() {
+    this.wsConnected = this._isAnyWsConnected();
+    return this.wsConnected;
   }
 
   _withOpLock(fn) {
@@ -610,13 +713,34 @@ export class LiveCollectorDaemon {
     return info;
   }
 
+  _buildSlotHealthSnapshot(telemetry, connected, role) {
+    const fallbackAddr = role === "primary" ? this.primaryAddress : this.secondaryAddress;
+    const address = telemetry?.address ?? fallbackAddr ?? null;
+    return {
+      connected,
+      address,
+      cluster: telemetry?.cluster ?? (address ? getHostCluster(address) : null),
+      local_port: telemetry?.localPort ?? null,
+      welcome_rtt_ms: telemetry?.welcomeRttMs ?? null,
+      last_heartbeat_rtt_ms: telemetry?.lastHeartbeatRttMs ?? null,
+      max_heartbeat_rtt_ms: telemetry?.maxHeartbeatRttMs ?? null,
+      last_raw_frame_at:
+        telemetry?.lastRawFrameMs !== null && telemetry?.lastRawFrameMs !== undefined
+          ? new Date(telemetry.lastRawFrameMs).toISOString()
+          : null,
+      raw_frames_received: telemetry?.rawFramesReceived ?? 0,
+      decoded_msgs_received: telemetry?.decodedMsgsReceived ?? 0,
+    };
+  }
+
   getHealthSnapshot() {
     const snap = this.recorder.getStateSnapshot();
-    const nowIso = new Date(this.nowFn()).toISOString();
+    const now = this.nowFn();
+    const nowIso = new Date(now).toISOString();
     return {
       status: this.stopped ? "stopping" : "ok",
       pid: process.pid,
-      uptime_sec: Math.round((this.nowFn() - this.startedAtMs) / 1000),
+      uptime_sec: Math.round((now - this.startedAtMs) / 1000),
       room_id: this.realRoomId,
       streamer_uid: this.resolvedStreamerUid,
       recorder_id: this.config.recorderId,
@@ -628,6 +752,20 @@ export class LiveCollectorDaemon {
       ws_disconnected_since:
         this.wsDisconnectedSinceMs !== null ? new Date(this.wsDisconnectedSinceMs).toISOString() : null,
       generation_id: this.generationId,
+      ws: {
+        dual_active: this.config.wsDualActive,
+        connected: this.wsConnected,
+        ...this._buildSlotHealthSnapshot(this.primaryTelemetry, this.primaryConnected, "primary"),
+        secondary: this.config.wsDualActive
+          ? this._buildSlotHealthSnapshot(this.secondaryTelemetry, this.secondaryConnected, "secondary")
+          : null,
+      },
+      diagnostics: {
+        event_loop: this.eventLoopObserver.peek(),
+        io_flush: this.recorder.getIoStats(),
+        dir_lock: this.dirLock.getStats(),
+        host_health: this.hostSelector.getSnapshot(now),
+      },
       auth: this.credManager.getSafeSummary(),
       session: snap,
       updated_at: nowIso,
@@ -649,6 +787,56 @@ export class LiveCollectorDaemon {
     }
   }
 
+  _clearSecondaryReconnectTimer() {
+    if (this.secondaryReconnectTimer) {
+      clearTimeout(this.secondaryReconnectTimer);
+      this.secondaryReconnectTimer = null;
+    }
+  }
+
+  _scheduleFastFailover({ role = "primary", batch, nextAddress, reason, details = {} }) {
+    if (this.stopped) return;
+    const isPrimary = role === "primary";
+    if (isPrimary) {
+      this._clearReconnectTimer();
+    } else {
+      this._clearSecondaryReconnectTimer();
+    }
+    const expectedGen = isPrimary ? this.generationId : this.secondaryGenerationId;
+    const delayMs = 200;
+
+    this.logger.warn("WS handshake failed before welcome; fast-failing over with current token.", {
+      role,
+      reason,
+      delay_ms: delayMs,
+      generation_id: expectedGen,
+      next_address: nextAddress,
+      ...details,
+    });
+
+    const timer = setTimeout(() => {
+      if (isPrimary) {
+        this.reconnectTimer = null;
+        if (this.stopped || expectedGen !== this.generationId) return;
+        void this.connectOnce({ reuseBatch: batch, addressOverride: nextAddress }).catch((err) => {
+          this.logger.error("Fast-failover connectOnce failed.", { error: err.message });
+        });
+      } else {
+        this.secondaryReconnectTimer = null;
+        if (this.stopped || expectedGen !== this.secondaryGenerationId) return;
+        void this._connectSecondary({ reuseBatch: batch, addressOverride: nextAddress }).catch((err) => {
+          this.logger.error("Secondary fast-failover reconnect failed.", { error: err.message });
+        });
+      }
+    }, delayMs);
+
+    if (isPrimary) {
+      this.reconnectTimer = timer;
+    } else {
+      this.secondaryReconnectTimer = timer;
+    }
+  }
+
   _scheduleReconnect(reason, delayMsOverride = null, details = {}) {
     if (this.stopped) return;
     this._clearReconnectTimer();
@@ -662,6 +850,7 @@ export class LiveCollectorDaemon {
     const expectedGen = this.generationId;
 
     this.logger.warn("Scheduling WS reconnect with fresh getDanmuInfo token.", {
+      role: "primary",
       reason,
       delay_ms: delayMs,
       attempt: this.backoffAttempt,
@@ -679,10 +868,45 @@ export class LiveCollectorDaemon {
     }, delayMs);
   }
 
+  _scheduleSecondaryReconnect(reason, delayMsOverride = null, details = {}) {
+    if (this.stopped || !this.config.wsDualActive) return;
+    this._clearSecondaryReconnectTimer();
+    const baseDelay =
+      delayMsOverride !== null
+        ? delayMsOverride
+        : Math.min(60_000, 2000 * Math.pow(2, Math.min(this.secondaryBackoffAttempt, 5)));
+    const jitter = Math.floor(Math.random() * 1000);
+    const delayMs = baseDelay + jitter;
+    this.secondaryBackoffAttempt += 1;
+    const expectedGen = this.secondaryGenerationId;
+
+    this.logger.warn("Scheduling secondary WS reconnect with fresh getDanmuInfo token.", {
+      role: "secondary",
+      reason,
+      delay_ms: delayMs,
+      attempt: this.secondaryBackoffAttempt,
+      generation_id: expectedGen,
+      ...details,
+    });
+
+    this.secondaryReconnectTimer = setTimeout(() => {
+      this.secondaryReconnectTimer = null;
+      if (this.stopped || expectedGen !== this.secondaryGenerationId) return;
+      void this._connectSecondary().catch((err) => {
+        this.logger.error("Secondary reconnect attempt failed.", { error: err.message });
+      });
+    }, delayMs);
+  }
+
   _closeWsInstance(ws) {
     if (!ws) return;
     ws._handoffActive = false;
     ws._retiringForHandoff = true;
+    try {
+      ws._cancelWelcomeTimeout?.();
+    } catch {
+      // ignore timer cleanup errors
+    }
     try {
       ws.close();
     } catch {
@@ -695,17 +919,42 @@ export class LiveCollectorDaemon {
       this._closeWsInstance(this.activeWs);
       this.activeWs = null;
     }
-    if (this.wsConnected) {
-      this.wsDisconnectedSinceMs = this.nowFn();
+    const prevConnected = this.wsConnected;
+    this.primaryConnected = false;
+    this._syncConnectedFlag();
+    if (prevConnected && !this.wsConnected) {
+      this.wsDisconnectedSinceMs ??= this.nowFn();
     }
-    this.wsConnected = false;
   }
 
-  async _createAndWireWsInstance({
-    gen,
-    effectiveCreds,
-    awaitLiveAck = false,
-  }) {
+  _closeSecondaryWs({ recordCleanReason = null } = {}) {
+    if (recordCleanReason && this.secondaryTelemetry && this.secondaryAddress) {
+      const now = this.nowFn();
+      const connectedMs =
+        this.secondaryTelemetry.welcomeAtMs !== null
+          ? Math.max(0, now - this.secondaryTelemetry.welcomeAtMs)
+          : 0;
+      this.hostSelector.recordDisconnect(this.secondaryAddress, {
+        connectedMs,
+        welcomeReceived: this.secondaryConnected,
+        decodedMsgsReceived: this.secondaryTelemetry.decodedMsgsReceived,
+        reason: recordCleanReason,
+        nowMs: now,
+      });
+    }
+    if (this.secondaryWs) {
+      this._closeWsInstance(this.secondaryWs);
+      this.secondaryWs = null;
+    }
+    const prevConnected = this.wsConnected;
+    this.secondaryConnected = false;
+    this._syncConnectedFlag();
+    if (prevConnected && !this.wsConnected) {
+      this.wsDisconnectedSinceMs ??= this.nowFn();
+    }
+  }
+
+  async _fetchFreshDanmuInfo(effectiveCreds) {
     const wbi = await fetchWbiKeys(effectiveCreds, {
       fetchImpl: this.fetchImpl,
       userAgent: this.config.userAgent,
@@ -722,22 +971,106 @@ export class LiveCollectorDaemon {
         nowSec: Math.floor(this.nowFn() / 1000),
       }
     );
+    return { wbi, danmuInfo };
+  }
 
-    const address = danmuInfo.addresses[this.hostIndex % danmuInfo.addresses.length];
-    this.hostIndex += 1;
+  async _createAndWireWsInstance({
+    gen,
+    effectiveCreds,
+    awaitLiveAck = false,
+    role = "primary",
+    danmuInfoOverride = null,
+    addressOverride = null,
+    ackTimeoutMsOverride = null,
+  }) {
+    this._ensureDiagnosticsStarted();
+
+    const danmuInfo = danmuInfoOverride || (await this._fetchFreshDanmuInfo(effectiveCreds)).danmuInfo;
+    const isPrimary = role === "primary";
+    const siblingAddress = isPrimary
+      ? this.secondaryWs
+        ? this.secondaryAddress
+        : null
+      : this.activeWs
+        ? this.primaryAddress
+        : null;
+    const address =
+      addressOverride ||
+      this.hostSelector.rankCandidates(danmuInfo.addresses, {
+        excludeAddresses: siblingAddress ? [siblingAddress] : [],
+        lastAddress: isPrimary ? this.primaryAddress : this.secondaryAddress,
+        preferDifferentClusterFrom: siblingAddress,
+        strictExclude: !isPrimary,
+        nowMs: this.nowFn(),
+      })[0];
+    if (!address) {
+      throw new Error(`No candidate WebSocket host available for ${role}`);
+    }
+
+    this.hostSelector.recordAttempt(address, this.nowFn());
     const uidNum = effectiveCreds?.DedeUserID ? Number(effectiveCreds.DedeUserID) : 0;
     const buvid = effectiveCreds?.buvid3 || undefined;
 
+    const telemetry = {
+      role,
+      gen,
+      address,
+      cluster: getHostCluster(address),
+      localPort: null,
+      localAddress: null,
+      openedAtMs: null,
+      joinSentAtMs: null,
+      welcomeAtMs: null,
+      welcomeRttMs: null,
+      lastHeartbeatSentMs: null,
+      lastHeartbeatReplyMs: null,
+      lastHeartbeatRttMs: null,
+      maxHeartbeatRttMs: null,
+      heartbeatsSent: 0,
+      heartbeatsReceived: 0,
+      lastRawFrameMs: null,
+      lastRawFrameBytes: null,
+      rawFramesReceived: 0,
+      lastDecodedMsgMs: null,
+      decodedMsgsReceived: 0,
+      businessEventsReceived: 0,
+      _lastDiagRawFrames: 0,
+      _lastDiagDecodedMsgs: 0,
+    };
+
+    const BUSINESS_CMDS = new Set([
+      "DANMU_MSG",
+      "DANMU_MSG_MIRROR",
+      "SEND_GIFT",
+      "SEND_GIFT_V2",
+      "SUPER_CHAT_MESSAGE",
+      "SUPER_CHAT_MESSAGE_JPN",
+      "USER_TOAST_MSG",
+      "USER_TOAST_MSG_V2",
+    ]);
+    const DISCONNECT_PRIORITY = {
+      ws_closed: 1,
+      ws_error: 2,
+      ws_welcome_timeout: 3,
+      ws_heartbeat_timeout: 3,
+    };
+
     let authAcceptedSeen = false;
+    let authRejectedSeen = false;
     let transportOpened = false;
     let ended = false;
     let rawClose = null;
     let rawError = null;
-    let lastHeartbeatReplyMs = null;
     let liveResolve;
     let liveReject;
     let ackTimeout = null;
+    let welcomeTimeout = null;
     let livePromise = null;
+    let pendingDisconnectReason = null;
+    let pendingDisconnectPriority = 0;
+    let pendingDisconnectScheduled = false;
+
+    const effectiveAckTimeoutMs = ackTimeoutMsOverride ?? this.liveAckTimeoutMs;
     if (awaitLiveAck) {
       livePromise = new Promise((resolve, reject) => {
         liveResolve = resolve;
@@ -745,18 +1078,45 @@ export class LiveCollectorDaemon {
       });
       ackTimeout = setTimeout(() => {
         liveReject(new Error("Candidate WS timed out waiting for room enter welcome (op=8, code=0)"));
-      }, this.liveAckTimeoutMs);
+      }, effectiveAckTimeoutMs);
     }
 
     const wrappedCreateWs = wrapCreateWebSocketWithAuthCheck(this.createWebSocket, {
-      onTransportClose: (ev) => { rawClose ??= ev; },
-      onTransportError: (ev) => { rawError ??= ev; },
+      nowFn: this.nowFn,
+      onTransportClose: (ev) => {
+        if (!rawClose || ev?.code !== undefined) {
+          rawClose = ev;
+        }
+      },
+      onTransportError: (ev) => {
+        rawError ??= ev;
+      },
+      onSendPacket: ({ op, tsMs }) => {
+        if (op === 7 && telemetry.joinSentAtMs === null) {
+          telemetry.joinSentAtMs = tsMs;
+        } else if (op === 2) {
+          telemetry.lastHeartbeatSentMs = tsMs;
+          telemetry.heartbeatsSent += 1;
+        }
+      },
+      onRawFrame: ({ bytes, tsMs }) => {
+        telemetry.lastRawFrameMs = tsMs;
+        telemetry.lastRawFrameBytes = bytes;
+        telemetry.rawFramesReceived += 1;
+      },
       onAuthAccepted: () => {
         authAcceptedSeen = true;
       },
       onAuthRejected: (res) => {
+        authRejectedSeen = true;
+        if (welcomeTimeout) {
+          clearTimeout(welcomeTimeout);
+          welcomeTimeout = null;
+        }
         this.logger.error("WebSocket join welcome (op=8) rejected by server.", {
+          role,
           generation_id: gen,
+          address,
           code: res.code,
         });
         if (awaitLiveAck) {
@@ -777,72 +1137,53 @@ export class LiveCollectorDaemon {
 
     const keep = new ManagedKeepLiveWS(this.realRoomId, wsOpts);
 
-    keep.addEventListener("open", () => {
-      if (ended || this.stopped || keep._retiringForHandoff) return;
-      transportOpened = true;
-      this.logger.info("WebSocket transport opened; awaiting room welcome (op=8 code=0).", {
-        generation_id: gen,
-        room_id: this.realRoomId,
-        address,
-      });
-    });
-
-    keep.addEventListener("live", () => {
-      if (ended || this.stopped || keep._retiringForHandoff) return;
-      if (!authAcceptedSeen) return;
-      if (awaitLiveAck) {
-        clearTimeout(ackTimeout);
-        liveResolve({ keep, address, token: danmuInfo.token, gen });
-        return;
+    const refreshLocalEndpoint = () => {
+      if (telemetry.localPort !== null) return;
+      const rawWs = keep.connection?.ws?._rawWs;
+      const ep = this.undiciDiag.getLocalEndpoint(rawWs);
+      if (ep) {
+        telemetry.localAddress = ep.local_address;
+        telemetry.localPort = ep.local_port;
       }
-      if (gen !== this.generationId) return;
-      const now = this.nowFn();
-      this.logger.info("WebSocket room welcome accepted.", {
-        generation_id: gen,
-        address,
-        disconnected_ms: this.wsDisconnectedSinceMs === null ? null : now - this.wsDisconnectedSinceMs,
-      });
-      this.wsConnected = true;
-      this.wsDisconnectedSinceMs = null;
-      this.lastWsHeartbeatAtMs = now;
-      this.backoffAttempt = 0;
-      this.recorder.recordConnectionOpen(now);
-      this.writeHealthFile();
-    });
-
-    keep.addEventListener("heartbeat", (ev) => {
-      if (ended || gen !== this.generationId || this.stopped || keep._retiringForHandoff) return;
-      lastHeartbeatReplyMs = this.nowFn();
-      this.lastWsHeartbeatAtMs = lastHeartbeatReplyMs;
-      this.recorder.recordHeartbeat(ev.data, lastHeartbeatReplyMs);
-    });
-
-    keep.addEventListener("msg", (ev) => {
-      if (this.stopped) return;
-      if (gen !== this.generationId && !keep._handoffActive) return;
-      const payload = ev.data;
-      const cmd = String(payload?.cmd || payload?.msg?.cmd || "UNKNOWN");
-      if (!this.dedupRing.shouldEmit(gen, cmd, payload)) {
-        return;
-      }
-      this.recorder.handleRawCommand(cmd, payload, this.nowFn(), {
-        onRequestRoomCheck: () => this.verifyAndPollRoom(),
-      });
-    });
+    };
 
     const finishDisconnect = (reason) => {
       if (ended) return;
       ended = true;
+      if (welcomeTimeout) {
+        clearTimeout(welcomeTimeout);
+        welcomeTimeout = null;
+      }
       if (awaitLiveAck) {
         clearTimeout(ackTimeout);
         liveReject(new Error(`Candidate WS disconnected before live ack (${reason})`));
       }
-      if (gen !== this.generationId || this.stopped || keep._retiringForHandoff) return;
+      const activeGen = isPrimary ? this.generationId : this.secondaryGenerationId;
+      if (gen !== activeGen || this.stopped || keep._retiringForHandoff) return;
+
       const now = this.nowFn();
-      this.wsConnected = false;
-      this.wsDisconnectedSinceMs ??= now;
-      this.recorder.recordConnectionGap(reason, now);
+      const connectedMs =
+        telemetry.welcomeAtMs !== null ? Math.max(0, now - telemetry.welcomeAtMs) : 0;
+      this.hostSelector.recordDisconnect(address, {
+        connectedMs,
+        welcomeReceived: authAcceptedSeen,
+        decodedMsgsReceived: telemetry.decodedMsgsReceived,
+        reason,
+        nowMs: now,
+      });
+
       this._closeWsInstance(keep);
+      if (isPrimary) {
+        this.primaryConnected = false;
+      } else {
+        this.secondaryConnected = false;
+      }
+      const anyConnected = this._syncConnectedFlag();
+      if (!anyConnected) {
+        this.wsDisconnectedSinceMs ??= now;
+        this.recorder.recordConnectionGap(reason, now);
+      }
+
       const secrets = this.credManager.getSecretsForRedaction();
       const closeReason = rawClose?.reason ? redactSecrets(String(rawClose.reason), secrets) : null;
       const errCode = rawError?.error?.code || rawError?.error?.cause?.code || rawError?.code || "";
@@ -857,21 +1198,292 @@ export class LiveCollectorDaemon {
             : String(errCode || errMsg);
         transportError = redactSecrets(rawText, secrets);
       }
-      this._scheduleReconnect(reason, null, {
+
+      let undiciSocketError = null;
+      if (reason === "ws_error" || (reason === "ws_closed" && rawClose?.code === 1006)) {
+        const uErr = this.undiciDiag.consumeRecentError(now, 2500);
+        if (uErr) {
+          const uRawText =
+            uErr.code && uErr.message
+              ? uErr.message.includes(uErr.code)
+                ? uErr.message
+                : `${uErr.code}: ${uErr.message}`
+              : String(uErr.code || uErr.message || "");
+          const safeUText = uRawText ? redactSecrets(uRawText, secrets) : null;
+          undiciSocketError = {
+            code: uErr.code,
+            syscall: uErr.syscall,
+            message: safeUText,
+          };
+          if (!transportError && safeUText) {
+            transportError = safeUText;
+          }
+        }
+      }
+
+      const elStats = this.eventLoopObserver.peek();
+      const ioStats = this.recorder.getIoStats();
+      const lockStats = this.dirLock.getStats();
+
+      const details = {
+        role,
         address,
+        cluster: telemetry.cluster,
+        local_port: telemetry.localPort,
         transport_opened: transportOpened,
         welcome_received: authAcceptedSeen,
-        last_heartbeat_age_ms: lastHeartbeatReplyMs === null ? null : now - lastHeartbeatReplyMs,
+        connected_ms: telemetry.welcomeAtMs !== null ? connectedMs : null,
+        welcome_rtt_ms: telemetry.welcomeRttMs,
+        last_heartbeat_sent_age_ms:
+          telemetry.lastHeartbeatSentMs === null ? null : Math.max(0, now - telemetry.lastHeartbeatSentMs),
+        last_heartbeat_age_ms:
+          telemetry.lastHeartbeatReplyMs === null ? null : Math.max(0, now - telemetry.lastHeartbeatReplyMs),
+        last_heartbeat_rtt_ms: telemetry.lastHeartbeatRttMs,
+        max_heartbeat_rtt_ms: telemetry.maxHeartbeatRttMs,
+        heartbeats_sent: telemetry.heartbeatsSent,
+        heartbeats_received: telemetry.heartbeatsReceived,
+        last_raw_frame_age_ms:
+          telemetry.lastRawFrameMs === null ? null : Math.max(0, now - telemetry.lastRawFrameMs),
+        last_raw_frame_bytes: telemetry.lastRawFrameBytes,
+        raw_frames_received: telemetry.rawFramesReceived,
+        last_decoded_msg_age_ms:
+          telemetry.lastDecodedMsgMs === null ? null : Math.max(0, now - telemetry.lastDecodedMsgMs),
+        decoded_msgs_received: telemetry.decodedMsgsReceived,
+        business_events_received: telemetry.businessEventsReceived,
         close_code: rawClose?.code ?? null,
         close_reason: closeReason,
         was_clean: rawClose?.wasClean ?? null,
         transport_error: transportError,
-      });
+        undici_socket_error: undiciSocketError,
+        event_loop_p99_ms: elStats.p99_ms,
+        event_loop_max_ms: elStats.max_ms,
+        last_flush_ms: ioStats.last_flush_ms,
+        max_flush_ms: ioStats.max_flush_ms,
+        slow_flush_count: ioStats.slow_flush_count,
+        last_lock_renew_ms: lockStats.last_renew_ms,
+        max_lock_renew_ms: lockStats.max_renew_ms,
+      };
+
+      const batch = isPrimary ? this._primaryDanmuBatch : this._secondaryDanmuBatch;
+      const otherActiveAddr = isPrimary
+        ? this.secondaryWs
+          ? this.secondaryAddress
+          : null
+        : this.activeWs
+          ? this.primaryAddress
+          : null;
+
+      if (
+        !authAcceptedSeen &&
+        !authRejectedSeen &&
+        batch &&
+        now - batch.fetchedAtMs < 60_000
+      ) {
+        batch.tried.add(address);
+        const excludes = [...batch.tried];
+        if (otherActiveAddr) excludes.push(otherActiveAddr);
+        const remaining = this.hostSelector.rankCandidates(batch.danmuInfo.addresses, {
+          excludeAddresses: excludes,
+          lastAddress: address,
+          preferDifferentClusterFrom: otherActiveAddr,
+          strictExclude: true,
+          nowMs: now,
+        });
+        if (remaining.length > 0) {
+          this.writeHealthFile();
+          this._scheduleFastFailover({
+            role,
+            batch,
+            nextAddress: remaining[0],
+            reason,
+            details,
+          });
+          return;
+        }
+      }
+
+      if (isPrimary) {
+        this._primaryDanmuBatch = null;
+        this.writeHealthFile();
+        this._scheduleReconnect(reason, null, details);
+      } else {
+        this._secondaryDanmuBatch = null;
+        this.writeHealthFile();
+        this._scheduleSecondaryReconnect(reason, null, details);
+      }
     };
+
+    const scheduleDisconnect = (reason) => {
+      if (ended) return;
+      const prio = DISCONNECT_PRIORITY[reason] ?? 1;
+      if (!pendingDisconnectScheduled || prio >= pendingDisconnectPriority) {
+        pendingDisconnectReason = reason;
+        pendingDisconnectPriority = prio;
+      }
+      if (!pendingDisconnectScheduled) {
+        pendingDisconnectScheduled = true;
+        queueMicrotask(() => {
+          finishDisconnect(pendingDisconnectReason || reason);
+        });
+      }
+    };
+
+    if (!awaitLiveAck && this.liveAckTimeoutMs > 0) {
+      welcomeTimeout = setTimeout(() => {
+        welcomeTimeout = null;
+        if (!authAcceptedSeen && !ended) {
+          scheduleDisconnect("ws_welcome_timeout");
+        }
+      }, this.liveAckTimeoutMs);
+    }
+    keep._cancelWelcomeTimeout = () => {
+      if (welcomeTimeout) {
+        clearTimeout(welcomeTimeout);
+        welcomeTimeout = null;
+      }
+    };
+
+    keep.addEventListener("open", () => {
+      if (ended || this.stopped || keep._retiringForHandoff) return;
+      const now = this.nowFn();
+      transportOpened = true;
+      telemetry.openedAtMs = now;
+      refreshLocalEndpoint();
+      this.logger.info("WebSocket transport opened; awaiting room welcome (op=8 code=0).", {
+        role,
+        generation_id: gen,
+        room_id: this.realRoomId,
+        address,
+        local_port: telemetry.localPort,
+      });
+    });
+
+    keep.addEventListener("live", () => {
+      if (ended || this.stopped || keep._retiringForHandoff) return;
+      if (!authAcceptedSeen) return;
+      if (welcomeTimeout) {
+        clearTimeout(welcomeTimeout);
+        welcomeTimeout = null;
+      }
+      const now = this.nowFn();
+      refreshLocalEndpoint();
+      telemetry.welcomeAtMs = now;
+      telemetry.welcomeRttMs =
+        telemetry.joinSentAtMs !== null
+          ? Math.max(0, now - telemetry.joinSentAtMs)
+          : telemetry.openedAtMs !== null
+            ? Math.max(0, now - telemetry.openedAtMs)
+            : null;
+      this.hostSelector.recordWelcome(address, {
+        welcomeRttMs: telemetry.welcomeRttMs,
+        nowMs: now,
+      });
+
+      if (awaitLiveAck) {
+        clearTimeout(ackTimeout);
+        liveResolve({ keep, address, token: danmuInfo.token, gen, telemetry, danmuInfo });
+        return;
+      }
+
+      const expectedGen = isPrimary ? this.generationId : this.secondaryGenerationId;
+      if (gen !== expectedGen) return;
+
+      const wasDisconnected = !this.wsConnected;
+      if (isPrimary) {
+        this.primaryConnected = true;
+        this.primaryAddress = address;
+        this.primaryTelemetry = telemetry;
+        this.backoffAttempt = 0;
+        this._primaryDanmuBatch = null;
+      } else {
+        this.secondaryConnected = true;
+        this.secondaryAddress = address;
+        this.secondaryTelemetry = telemetry;
+        this.secondaryBackoffAttempt = 0;
+        this._secondaryDanmuBatch = null;
+      }
+      this._syncConnectedFlag();
+      const disconnectedMs =
+        this.wsDisconnectedSinceMs === null ? null : Math.max(0, now - this.wsDisconnectedSinceMs);
+      this.wsDisconnectedSinceMs = null;
+      this.lastWsHeartbeatAtMs = Math.max(this.lastWsHeartbeatAtMs || 0, now);
+
+      if (isPrimary || wasDisconnected) {
+        this.recorder.recordConnectionOpen(now);
+      }
+
+      this.logger.info(
+        isPrimary ? "WebSocket room welcome accepted." : "Secondary WebSocket room welcome accepted.",
+        {
+          role,
+          generation_id: gen,
+          address,
+          cluster: telemetry.cluster,
+          local_port: telemetry.localPort,
+          welcome_rtt_ms: telemetry.welcomeRttMs,
+          disconnected_ms: isPrimary ? disconnectedMs : null,
+        }
+      );
+      this.writeHealthFile();
+    });
+
+    keep.addEventListener("heartbeat", (ev) => {
+      const expectedGen = isPrimary ? this.generationId : this.secondaryGenerationId;
+      if (ended || gen !== expectedGen || this.stopped || keep._retiringForHandoff) return;
+      const now = this.nowFn();
+      const hbRttMs =
+        telemetry.lastHeartbeatSentMs !== null
+          ? Math.max(0, now - telemetry.lastHeartbeatSentMs)
+          : null;
+      telemetry.lastHeartbeatReplyMs = now;
+      telemetry.lastHeartbeatRttMs = hbRttMs;
+      telemetry.heartbeatsReceived += 1;
+      if (
+        hbRttMs !== null &&
+        (telemetry.maxHeartbeatRttMs === null || hbRttMs > telemetry.maxHeartbeatRttMs)
+      ) {
+        telemetry.maxHeartbeatRttMs = hbRttMs;
+      }
+      if (hbRttMs !== null && hbRttMs > 3000) {
+        this.logger.warn("High WS heartbeat RTT detected.", {
+          role,
+          generation_id: gen,
+          address,
+          local_port: telemetry.localPort,
+          heartbeat_rtt_ms: hbRttMs,
+        });
+      }
+      this.lastWsHeartbeatAtMs = Math.max(this.lastWsHeartbeatAtMs || 0, now);
+      if (isPrimary || !this.primaryConnected) {
+        this.recorder.recordHeartbeat(ev.data, now);
+      }
+    });
+
+    keep.addEventListener("msg", (ev) => {
+      if (this.stopped) return;
+      const expectedGen = isPrimary ? this.generationId : this.secondaryGenerationId;
+      if (gen !== expectedGen && !keep._handoffActive) return;
+      const now = this.nowFn();
+      telemetry.lastDecodedMsgMs = now;
+      telemetry.decodedMsgsReceived += 1;
+      const payload = ev.data;
+      const cmd = String(payload?.cmd || payload?.msg?.cmd || "UNKNOWN");
+      if (!this.dedupRing.shouldEmit(gen, cmd, payload)) {
+        return;
+      }
+      if (BUSINESS_CMDS.has(cmd)) {
+        telemetry.businessEventsReceived += 1;
+      }
+      this.recorder.handleRawCommand(cmd, payload, now, {
+        onRequestRoomCheck: () => this.verifyAndPollRoom(),
+      });
+    });
+
     // The SDK synchronously emits close before its more specific timeout or error event.
-    keep.addEventListener("close", () => queueMicrotask(() => finishDisconnect("ws_closed")));
-    keep.addEventListener("timeout", () => finishDisconnect("ws_heartbeat_timeout"));
-    keep.addEventListener("e", () => finishDisconnect("ws_error"));
+    // Merge all terminal events in one microtask with priority so OS error + close(1006) are preserved together.
+    keep.addEventListener("close", () => scheduleDisconnect("ws_closed"));
+    keep.addEventListener("timeout", () => scheduleDisconnect("ws_heartbeat_timeout"));
+    keep.addEventListener("e", () => scheduleDisconnect("ws_error"));
 
     if (awaitLiveAck) {
       try {
@@ -883,23 +1495,48 @@ export class LiveCollectorDaemon {
       }
     }
 
-    return { generationId: gen, address, token: danmuInfo.token, keep };
+    return { generationId: gen, address, token: danmuInfo.token, keep, danmuInfo, telemetry };
   }
 
-  async connectOnce() {
+  async connectOnce({ reuseBatch = null, addressOverride = null } = {}) {
     if (this.stopped) return null;
+    this._ensureDiagnosticsStarted();
     const gen = ++this._nextGenSeq;
     this.generationId = gen;
     this._clearReconnectTimer();
     this._closeActiveWs();
 
     try {
-      await this.verifyAndPollRoom();
+      let danmuInfo = null;
       const effectiveCreds = this.credManager.getEffectiveCreds();
+      if (reuseBatch) {
+        danmuInfo = reuseBatch.danmuInfo;
+      } else {
+        await this.verifyAndPollRoom();
+        danmuInfo = (await this._fetchFreshDanmuInfo(effectiveCreds)).danmuInfo;
+      }
+
+      const excluded = new Set(reuseBatch ? Array.from(reuseBatch.tried) : []);
+      if (this.secondaryWs && this.secondaryAddress) {
+        excluded.add(this.secondaryAddress);
+      }
+      const ranked = this.hostSelector.rankCandidates(danmuInfo.addresses, {
+        excludeAddresses: Array.from(excluded),
+        lastAddress: this.primaryAddress,
+        preferDifferentClusterFrom:
+          this.secondaryWs && this.secondaryAddress ? this.secondaryAddress : null,
+        strictExclude: Boolean(reuseBatch),
+        nowMs: this.nowFn(),
+      });
+      const chosenAddress = addressOverride || ranked[0] || danmuInfo.addresses[0];
+
       const res = await this._createAndWireWsInstance({
         gen,
         effectiveCreds,
         awaitLiveAck: false,
+        role: "primary",
+        danmuInfoOverride: danmuInfo,
+        addressOverride: chosenAddress,
       });
 
       if (this.stopped || gen !== this.generationId) {
@@ -907,26 +1544,63 @@ export class LiveCollectorDaemon {
         return null;
       }
       this.activeWs = res.keep;
+      this.primaryAddress = res.address;
+      this.primaryTelemetry = res.telemetry;
+
+      if (reuseBatch) {
+        reuseBatch.tried.add(res.address);
+        this._primaryDanmuBatch = reuseBatch;
+      } else {
+        this._primaryDanmuBatch = {
+          danmuInfo,
+          fetchedAtMs: this.nowFn(),
+          tried: new Set([res.address]),
+        };
+      }
+
+      if (
+        this.config.wsDualActive &&
+        !this.secondaryWs &&
+        !this.secondaryReconnectTimer &&
+        !reuseBatch
+      ) {
+        void this._connectSecondary({
+          effectiveCreds,
+          reuseDanmuInfo: danmuInfo,
+        }).catch((err) => {
+          this.logger.warn("Dual-WS initial secondary connect warning.", {
+            error: redactSecrets(err.message, this.credManager.getSecretsForRedaction()),
+          });
+        });
+      }
       return res;
     } catch (err) {
       if (this.stopped || gen !== this.generationId) return null;
+      this._primaryDanmuBatch = null;
       if (err instanceof BilibiliRiskControlError) {
         this.wbiKeys = null;
         const cooldownMs = (err.retryAfterSec || 240) * 1000;
-        this.recorder.recordConnectionGap(`risk_control_${err.code}`, this.nowFn());
+        if (!this.wsConnected) {
+          this.recorder.recordConnectionGap(`risk_control_${err.code}`, this.nowFn());
+        }
         this.logger.error("Risk control hit during getDanmuInfo; entering cooldown.", {
+          role: "primary",
           code: err.code,
           cooldown_ms: cooldownMs,
         });
         this._scheduleReconnect(`risk_control_${err.code}`, cooldownMs);
         return null;
       }
-      this.wsConnected = false;
-      if (this.wsDisconnectedSinceMs === null) {
-        this.wsDisconnectedSinceMs = this.nowFn();
+      this.primaryConnected = false;
+      this._syncConnectedFlag();
+      if (!this.wsConnected) {
+        if (this.wsDisconnectedSinceMs === null) {
+          this.wsDisconnectedSinceMs = this.nowFn();
+        }
+        this.recorder.recordConnectionGap("connect_error", this.nowFn());
       }
-      this.recorder.recordConnectionGap("connect_error", this.nowFn());
       this.logger.error("Failed connecting to Bilibili live room.", {
+        role: "primary",
         generation_id: gen,
         error: redactSecrets(err.message, this.credManager.getSecretsForRedaction()),
       });
@@ -935,10 +1609,115 @@ export class LiveCollectorDaemon {
     }
   }
 
+  async _connectSecondary({
+    effectiveCreds = undefined,
+    reuseDanmuInfo = null,
+    reuseBatch = null,
+    addressOverride = null,
+  } = {}) {
+    if (this.stopped || !this.config.wsDualActive) return null;
+    this._ensureDiagnosticsStarted();
+    const gen = ++this._nextGenSeq;
+    this.secondaryGenerationId = gen;
+    this._clearSecondaryReconnectTimer();
+    this._closeSecondaryWs();
+
+    try {
+      const creds =
+        effectiveCreds !== undefined ? effectiveCreds : this.credManager.getEffectiveCreds();
+      const danmuInfo = reuseBatch
+        ? reuseBatch.danmuInfo
+        : reuseDanmuInfo || (await this._fetchFreshDanmuInfo(creds)).danmuInfo;
+
+      const excluded = new Set(reuseBatch ? Array.from(reuseBatch.tried) : []);
+      if (this.primaryAddress) {
+        excluded.add(this.primaryAddress);
+      }
+      const ranked = this.hostSelector.rankCandidates(danmuInfo.addresses, {
+        excludeAddresses: Array.from(excluded),
+        lastAddress: this.secondaryAddress,
+        preferDifferentClusterFrom: this.primaryAddress,
+        strictExclude: true,
+        nowMs: this.nowFn(),
+      });
+      const chosenAddress = addressOverride || ranked[0] || null;
+      if (!chosenAddress) {
+        this._secondaryDanmuBatch = null;
+        this.logger.info(
+          "Dual-WS secondary skipped: no alternate host available in getDanmuInfo host_list.",
+          {
+            generation_id: gen,
+            primary_address: this.primaryAddress,
+          }
+        );
+        return null;
+      }
+
+      const res = await this._createAndWireWsInstance({
+        gen,
+        effectiveCreds: creds,
+        awaitLiveAck: false,
+        role: "secondary",
+        danmuInfoOverride: danmuInfo,
+        addressOverride: chosenAddress,
+      });
+
+      if (this.stopped || gen !== this.secondaryGenerationId) {
+        this._closeWsInstance(res.keep);
+        return null;
+      }
+      this.secondaryWs = res.keep;
+      this.secondaryAddress = res.address;
+      this.secondaryTelemetry = res.telemetry;
+
+      if (reuseBatch) {
+        reuseBatch.tried.add(res.address);
+        this._secondaryDanmuBatch = reuseBatch;
+      } else {
+        this._secondaryDanmuBatch = {
+          danmuInfo,
+          fetchedAtMs: this.nowFn(),
+          tried: new Set([res.address]),
+        };
+      }
+      return res;
+    } catch (err) {
+      if (this.stopped || gen !== this.secondaryGenerationId) return null;
+      this._secondaryDanmuBatch = null;
+      if (err instanceof BilibiliRiskControlError) {
+        this.wbiKeys = null;
+        const cooldownMs = (err.retryAfterSec || 240) * 1000;
+        if (!this.wsConnected) {
+          this.recorder.recordConnectionGap(`risk_control_${err.code}`, this.nowFn());
+        }
+        this.logger.error("Risk control hit during secondary getDanmuInfo; entering cooldown.", {
+          role: "secondary",
+          code: err.code,
+          cooldown_ms: cooldownMs,
+        });
+        this._scheduleSecondaryReconnect(`risk_control_${err.code}`, cooldownMs);
+        return null;
+      }
+      this.secondaryConnected = false;
+      this._syncConnectedFlag();
+      if (!this.wsConnected) {
+        this.wsDisconnectedSinceMs ??= this.nowFn();
+        this.recorder.recordConnectionGap("connect_error", this.nowFn());
+      }
+      this.logger.warn("Secondary WebSocket connection failed.", {
+        role: "secondary",
+        generation_id: gen,
+        error: redactSecrets(err.message, this.credManager.getSecretsForRedaction()),
+      });
+      this._scheduleSecondaryReconnect("connect_error");
+      return null;
+    }
+  }
+
   /**
    * Zero-downtime / stage-then-commit connection swap:
    * Keeps existing healthy WS running while candidate authenticates with fresh WBI/getDanmuInfo + verifies
-   * `op=8 code=0`. If candidate fails, closes candidate and leaves old WS untouched.
+   * `op=8 code=0`. If candidate fails, tries remaining hosts with the same token before leaving old WS untouched.
    */
   async hotSwapConnection({
     candidateCreds = undefined,
@@ -949,29 +1728,87 @@ export class LiveCollectorDaemon {
     if (this.stopped) {
       return { ok: false, error: "Daemon stopped" };
     }
+    this._ensureDiagnosticsStarted();
     const oldWs = this.activeWs;
-    const candGen = ++this._nextGenSeq;
+    const oldAddr = this.primaryAddress;
+    const oldTel = this.primaryTelemetry;
+    const oldConnected = this.primaryConnected;
     const credsToUse = candidateCreds !== undefined ? candidateCreds : this.credManager.getEffectiveCreds();
 
-    let candRes = null;
+    let danmuInfo;
     try {
-      candRes = await this._createAndWireWsInstance({
-        gen: candGen,
-        effectiveCreds: credsToUse,
-        awaitLiveAck: true,
-      });
+      danmuInfo = (await this._fetchFreshDanmuInfo(credsToUse)).danmuInfo;
     } catch (err) {
-      this.logger.warn("Candidate WS failed during hotSwapConnection; retaining existing healthy connection.", {
+      this.logger.warn("Failed fetching getDanmuInfo during hotSwapConnection; retaining existing healthy connection.", {
         reason,
         error: redactSecrets(err.message, this.credManager.getSecretsForRedaction()),
       });
       return { ok: false, error: err.message };
     }
 
+    const rankedCandidates = this.hostSelector.rankCandidates(danmuInfo.addresses, {
+      lastAddress: oldAddr,
+      nowMs: this.nowFn(),
+    });
+    const ackCapMs = Math.min(this.liveAckTimeoutMs, 8000);
+    let candRes = null;
+    let candGen = null;
+    let lastErr = null;
+
+    for (const candidateAddr of rankedCandidates) {
+      candGen = ++this._nextGenSeq;
+      try {
+        candRes = await this._createAndWireWsInstance({
+          gen: candGen,
+          effectiveCreds: credsToUse,
+          awaitLiveAck: true,
+          role: "primary",
+          danmuInfoOverride: danmuInfo,
+          addressOverride: candidateAddr,
+          ackTimeoutMsOverride: ackCapMs,
+        });
+        break;
+      } catch (err) {
+        lastErr = err;
+        this.hostSelector.recordDisconnect(candidateAddr, {
+          connectedMs: 0,
+          welcomeReceived: false,
+          decodedMsgsReceived: 0,
+          reason: "hot_swap_candidate_failed",
+          nowMs: this.nowFn(),
+        });
+        if (/op=8 rejected with code=/.test(err.message)) {
+          break;
+        }
+      }
+    }
+
+    if (!candRes) {
+      const errMsg = lastErr ? lastErr.message : "No healthy candidate WebSocket host";
+      this.logger.warn("Candidate WS failed during hotSwapConnection; retaining existing healthy connection.", {
+        reason,
+        error: redactSecrets(errMsg, this.credManager.getSecretsForRedaction()),
+      });
+      return { ok: false, error: errMsg };
+    }
+
     // Candidate proved op=8 code=0! Now commit candidate credentials atomically if staged.
     if (commitOnSuccess && candidateCreds) {
       await this.credManager.commitCredentials(candidateCreds, { navResult: commitNavResult });
       this.recorder.setAuthMode(this.credManager.getSafeSummary().auth_mode);
+    }
+
+    if (oldTel && oldAddr) {
+      const nowSwap = this.nowFn();
+      const connectedMs =
+        oldTel.welcomeAtMs !== null ? Math.max(0, nowSwap - oldTel.welcomeAtMs) : 0;
+      this.hostSelector.recordDisconnect(oldAddr, {
+        connectedMs,
+        welcomeReceived: oldConnected,
+        decodedMsgsReceived: oldTel.decodedMsgsReceived,
+        reason: "hot_swap",
+        nowMs: nowSwap,
+      });
     }
 
     if (oldWs) {
@@ -981,9 +1818,13 @@ export class LiveCollectorDaemon {
     candRes.keep._handoffActive = true;
     this.activeWs = candRes.keep;
     this.generationId = candGen;
-    this.wsConnected = true;
+    this.primaryConnected = true;
+    this.primaryAddress = candRes.address;
+    this.primaryTelemetry = candRes.telemetry;
+    this._primaryDanmuBatch = null;
+    this._syncConnectedFlag();
     this.wsDisconnectedSinceMs = null;
-    this.lastWsHeartbeatAtMs = this.nowFn();
+    this.lastWsHeartbeatAtMs = Math.max(this.lastWsHeartbeatAtMs || 0, this.nowFn());
     this.backoffAttempt = 0;
 
     // Brief overlap window while multiset dedup prevents loss or double-counting
@@ -995,10 +1836,25 @@ export class LiveCollectorDaemon {
     }
     candRes.keep._handoffActive = false;
 
+    if (this.config.wsDualActive) {
+      this._closeSecondaryWs({ recordCleanReason: "hot_swap" });
+      void this._connectSecondary({
+        effectiveCreds: credsToUse,
+        reuseDanmuInfo: danmuInfo,
+      }).catch((err) => {
+        this.logger.warn("Dual-WS secondary refresh after hotSwap failed.", {
+          error: redactSecrets(err.message, this.credManager.getSecretsForRedaction()),
+        });
+      });
+    }
+
     this.writeHealthFile();
     this.logger.info("Completed zero-gap WebSocket hot swap.", {
       reason,
       generation_id: candGen,
+      address: candRes.address,
+      local_port: candRes.telemetry?.localPort ?? null,
+      welcome_rtt_ms: candRes.telemetry?.welcomeRttMs ?? null,
       auth_mode: this.credManager.getSafeSummary().auth_mode,
     });
     return {
@@ -1105,8 +1961,64 @@ export class LiveCollectorDaemon {
     });
   }
 
+  _emitPeriodicDiagnostics() {
+    if (this.stopped) return;
+    const el = this.eventLoopObserver.sampleAndReset();
+    const io = this.recorder.getIoStats();
+    const lockStats = this.dirLock.getStats();
+
+    if (el.max_ms !== null && el.max_ms > 250) {
+      this.logger.warn("High Node event loop delay detected.", {
+        event_loop_p99_ms: el.p99_ms,
+        event_loop_max_ms: el.max_ms,
+        event_loop_peak_max_ms: el.peak_max_ms,
+        max_flush_ms: io.max_flush_ms,
+        last_lock_renew_ms: lockStats.last_renew_ms,
+      });
+    }
+    if (lockStats.last_renew_ms !== null && lockStats.last_renew_ms > 200) {
+      this.logger.warn("Slow DataDirLock lease fsync detected.", {
+        last_lock_renew_ms: lockStats.last_renew_ms,
+        max_lock_renew_ms: lockStats.max_renew_ms,
+        slow_renew_count: lockStats.slow_renew_count,
+      });
+    }
+
+    if (this.recorder.state === "LIVE" && this.wsConnected) {
+      const pTel = this.primaryTelemetry;
+      const rawDelta = pTel ? pTel.rawFramesReceived - pTel._lastDiagRawFrames : 0;
+      const msgDelta = pTel ? pTel.decodedMsgsReceived - pTel._lastDiagDecodedMsgs : 0;
+      if (pTel) {
+        pTel._lastDiagRawFrames = pTel.rawFramesReceived;
+        pTel._lastDiagDecodedMsgs = pTel.decodedMsgsReceived;
+      }
+      const sTel = this.secondaryTelemetry;
+      const secDelta = sTel ? sTel.rawFramesReceived - sTel._lastDiagRawFrames : 0;
+      if (sTel) {
+        sTel._lastDiagRawFrames = sTel.rawFramesReceived;
+        sTel._lastDiagDecodedMsgs = sTel.decodedMsgsReceived;
+      }
+      this.logger.info("WS telemetry summary.", {
+        generation_id: this.generationId,
+        address: this.primaryAddress,
+        local_port: pTel?.localPort ?? null,
+        heartbeat_rtt_ms: pTel?.lastHeartbeatRttMs ?? null,
+        raw_frames_delta: rawDelta,
+        decoded_msgs_delta: msgDelta,
+        secondary_address: this.config.wsDualActive ? this.secondaryAddress : undefined,
+        secondary_local_port: this.config.wsDualActive ? sTel?.localPort ?? null : undefined,
+        secondary_raw_frames_delta: this.config.wsDualActive ? secDelta : undefined,
+        event_loop_p99_ms: el.p99_ms,
+        event_loop_max_ms: el.max_ms,
+        max_flush_ms: io.max_flush_ms,
+        last_lock_renew_ms: lockStats.last_renew_ms,
+      });
+    }
+  }
+
   async start() {
     this.dirLock.acquire();
+    this._ensureDiagnosticsStarted();
     try {
       fs.mkdirSync(this.config.dataDir, { recursive: true });
       const authSummary = await this.credManager.init();
@@ -1211,8 +2123,16 @@ export class LiveCollectorDaemon {
         this.writeHealthFile();
       }, 30_000);
 
+      if (this.config.wsDiagnosticLogSec > 0) {
+        this.diagTimer = setInterval(() => {
+          this._emitPeriodicDiagnostics();
+        }, this.config.wsDiagnosticLogSec * 1000);
+      }
+
       this.writeHealthFile();
     } catch (err) {
+      this.eventLoopObserver.stop();
+      this.undiciDiag.stop();
       this.dirLock.release();
       throw err;
     }
@@ -1222,20 +2142,26 @@ export class LiveCollectorDaemon {
     if (this.stopped) return;
     this.stopped = true;
     this._clearReconnectTimer();
+    this._clearSecondaryReconnectTimer();
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.cookieTimer) clearInterval(this.cookieTimer);
     if (this.healthTimer) clearInterval(this.healthTimer);
     if (this.credWatchTimer) clearInterval(this.credWatchTimer);
+    if (this.diagTimer) clearInterval(this.diagTimer);
     this.pollTimer = null;
     this.cookieTimer = null;
     this.healthTimer = null;
     this.credWatchTimer = null;
+    this.diagTimer = null;
+    this._closeSecondaryWs({ recordCleanReason: "shutdown" });
     this._closeActiveWs();
     if (this.adminServer) {
       await this.adminServer.stop();
     }
     await this.recorder.shutdown({ sealOnExit: this.config.sealOnExit });
     this.writeHealthFile();
+    this.eventLoopObserver.stop();
+    this.undiciDiag.stop();
     this.dirLock.release();
     this.logger.info("Collector stopped cleanly.", { seal_on_exit: this.config.sealOnExit });
   }
