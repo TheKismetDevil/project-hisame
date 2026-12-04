@@ -279,3 +279,49 @@ test("SessionRecorder handles already-live startup, midnight rollover, duplicate
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("SessionRecorder replaces Live_<roomId> placeholder when first real room title arrives", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-title-fix-"));
+  try {
+    let clockMs = BASE_TS_MS;
+    const rec = new SessionRecorder({
+      dataDir: tmpDir,
+      roomId: 1907445415,
+      streamerUid: "3707022289668908",
+      recorderId: "vps-main",
+      endGraceSec: 0,
+      nowFn: () => clockMs,
+    });
+
+    // WS LIVE event arrives first with no title -> seeds Live_1907445415 placeholder
+    rec.handleRawCommand("LIVE", { cmd: "LIVE", live_time: Math.floor(BASE_TS_MS / 1000) }, clockMs);
+    assert.deepEqual(rec.active.meta.title_history, ["Live_1907445415"]);
+
+    // 12s later Room/get_info delivers actual stream title -> replaces placeholder in-place
+    clockMs += 12_000;
+    await rec.handleRoomInfo(
+      {
+        room_id: 1907445415,
+        uid: "3707022289668908",
+        live_status: 1,
+        live_time_sec: Math.floor(BASE_TS_MS / 1000),
+        title: "Real First Title",
+        area_name: "虚拟日常",
+      },
+      clockMs
+    );
+    assert.equal(rec.active.meta.title, "Real First Title");
+    assert.deepEqual(rec.active.meta.title_history, ["Real First Title"]);
+    assert.equal(rec.active.meta.title_timeline.length, 1);
+    assert.equal(rec.active.meta.title_timeline[0].title, "Real First Title");
+
+    // Genuine mid-stream ROOM_CHANGE appends normally
+    clockMs += 60_000;
+    rec.handleRawCommand("ROOM_CHANGE", { cmd: "ROOM_CHANGE", data: { title: "Second Real Title", area_name: "唱见" } }, clockMs);
+    const sealed = await rec.sealSession({ endMs: clockMs + 5000, reason: "room_offline" });
+    assert.deepEqual(sealed.meta.title_history, ["Real First Title", "Second Real Title"]);
+    assert.equal(sealed.meta.title_timeline.length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

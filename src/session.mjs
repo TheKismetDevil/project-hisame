@@ -1212,6 +1212,41 @@ export class SessionRecorder {
     const clean = String(newTitle || "").trim();
     if (!clean) return;
     const m = this.active.meta;
+    const placeholder = `Live_${this.roomId}`;
+
+    // Replace synthetic initial placeholder (e.g. when WS `LIVE` precedes first `Room/get_info` title)
+    if (
+      clean !== placeholder &&
+      m.title_history.length === 1 &&
+      m.title_history[0] === placeholder
+    ) {
+      m.title = clean;
+      m.title_history = [clean];
+      if (
+        m.title_timeline.length === 1 &&
+        m.title_timeline[0]?.title === placeholder &&
+        m.title_timeline[0]?.source === "session_start"
+      ) {
+        m.title_timeline[0] = {
+          ...m.title_timeline[0],
+          title: clean,
+          area: area || m.title_timeline[0].area || "",
+          source,
+        };
+      } else {
+        const parts = formatTzDateParts(tsMs, this.timezone);
+        m.title_timeline.push({
+          ts_ms: tsMs,
+          cst: parts.iso,
+          title: clean,
+          area: area || "",
+          source,
+        });
+      }
+      this._saveMeta();
+      return;
+    }
+
     const prevLatest = m.title_history[m.title_history.length - 1];
     if (!m.title_history.includes(clean)) {
       m.title_history.push(clean);
