@@ -313,7 +313,7 @@ export function inspectBilibiliFrameWelcome(rawBuffer) {
  * Wraps the underlying WebSocket factory before `@laplace.live/ws` sees incoming `op=8` packets.
  * `@laplace.live/ws` blindly fires `"live"` on ANY `op=8`; this rejects non-zero auth codes!
  */
-export function wrapCreateWebSocketWithAuthCheck(baseCreateWs, { onAuthAccepted = null, onAuthRejected = null } = {}) {
+export function wrapCreateWebSocketWithAuthCheck(baseCreateWs, { onAuthAccepted, onAuthRejected, onTransportClose, onTransportError } = {}) {
   return (address) => {
     const rawWs = baseCreateWs ? baseCreateWs(address) : new WebSocket(address);
     const proxy = new EventTarget();
@@ -335,10 +335,12 @@ export function wrapCreateWebSocketWithAuthCheck(baseCreateWs, { onAuthAccepted 
     rawWs.addEventListener("open", () => {
       if (!rejected) proxy.dispatchEvent(new Event("open"));
     });
-    rawWs.addEventListener("close", () => {
+    rawWs.addEventListener("close", (ev) => {
+      onTransportClose?.(ev);
       proxy.dispatchEvent(new Event("close"));
     });
-    rawWs.addEventListener("error", () => {
+    rawWs.addEventListener("error", (ev) => {
+      onTransportError?.(ev);
       proxy.dispatchEvent(new Event("error"));
     });
     rawWs.addEventListener("message", (e) => {
@@ -647,7 +649,7 @@ export class LiveCollectorDaemon {
     }
   }
 
-  _scheduleReconnect(reason, delayMsOverride = null) {
+  _scheduleReconnect(reason, delayMsOverride = null, details = {}) {
     if (this.stopped) return;
     this._clearReconnectTimer();
     const baseDelay =
@@ -664,6 +666,7 @@ export class LiveCollectorDaemon {
       delay_ms: delayMs,
       attempt: this.backoffAttempt,
       generation_id: expectedGen,
+      ...details,
     });
 
     // Intentionally NOT .unref() so Node stays alive through reconnect backoff!
@@ -726,6 +729,11 @@ export class LiveCollectorDaemon {
     const buvid = effectiveCreds?.buvid3 || undefined;
 
     let authAcceptedSeen = false;
+    let transportOpened = false;
+    let ended = false;
+    let rawClose = null;
+    let rawError = null;
+    let lastHeartbeatReplyMs = null;
     let liveResolve;
     let liveReject;
     let ackTimeout = null;
@@ -741,6 +749,8 @@ export class LiveCollectorDaemon {
     }
 
     const wrappedCreateWs = wrapCreateWebSocketWithAuthCheck(this.createWebSocket, {
+      onTransportClose: (ev) => { rawClose ??= ev; },
+      onTransportError: (ev) => { rawError ??= ev; },
       onAuthAccepted: () => {
         authAcceptedSeen = true;
       },
@@ -768,7 +778,8 @@ export class LiveCollectorDaemon {
     const keep = new ManagedKeepLiveWS(this.realRoomId, wsOpts);
 
     keep.addEventListener("open", () => {
-      if (this.stopped || keep._retiringForHandoff) return;
+      if (ended || this.stopped || keep._retiringForHandoff) return;
+      transportOpened = true;
       this.logger.info("WebSocket transport opened; awaiting room welcome (op=8 code=0).", {
         generation_id: gen,
         room_id: this.realRoomId,
@@ -777,7 +788,7 @@ export class LiveCollectorDaemon {
     });
 
     keep.addEventListener("live", () => {
-      if (this.stopped || keep._retiringForHandoff) return;
+      if (ended || this.stopped || keep._retiringForHandoff) return;
       if (!authAcceptedSeen) return;
       if (awaitLiveAck) {
         clearTimeout(ackTimeout);
@@ -785,18 +796,25 @@ export class LiveCollectorDaemon {
         return;
       }
       if (gen !== this.generationId) return;
+      const now = this.nowFn();
+      this.logger.info("WebSocket room welcome accepted.", {
+        generation_id: gen,
+        address,
+        disconnected_ms: this.wsDisconnectedSinceMs === null ? null : now - this.wsDisconnectedSinceMs,
+      });
       this.wsConnected = true;
       this.wsDisconnectedSinceMs = null;
-      this.lastWsHeartbeatAtMs = this.nowFn();
+      this.lastWsHeartbeatAtMs = now;
       this.backoffAttempt = 0;
-      this.recorder.recordConnectionOpen(this.nowFn());
+      this.recorder.recordConnectionOpen(now);
       this.writeHealthFile();
     });
 
     keep.addEventListener("heartbeat", (ev) => {
-      if (gen !== this.generationId || this.stopped || keep._retiringForHandoff) return;
-      this.lastWsHeartbeatAtMs = this.nowFn();
-      this.recorder.recordHeartbeat(ev.data, this.nowFn());
+      if (ended || gen !== this.generationId || this.stopped || keep._retiringForHandoff) return;
+      lastHeartbeatReplyMs = this.nowFn();
+      this.lastWsHeartbeatAtMs = lastHeartbeatReplyMs;
+      this.recorder.recordHeartbeat(ev.data, lastHeartbeatReplyMs);
     });
 
     keep.addEventListener("msg", (ev) => {
@@ -812,41 +830,48 @@ export class LiveCollectorDaemon {
       });
     });
 
-    keep.addEventListener("timeout", () => {
+    const finishDisconnect = (reason) => {
+      if (ended) return;
+      ended = true;
       if (awaitLiveAck) {
         clearTimeout(ackTimeout);
-        liveReject(new Error("Candidate WS heartbeat timeout before live ack"));
+        liveReject(new Error(`Candidate WS disconnected before live ack (${reason})`));
       }
       if (gen !== this.generationId || this.stopped || keep._retiringForHandoff) return;
+      const now = this.nowFn();
       this.wsConnected = false;
-      this.wsDisconnectedSinceMs = this.nowFn();
-      this.recorder.recordConnectionGap("ws_heartbeat_timeout", this.nowFn());
+      this.wsDisconnectedSinceMs ??= now;
+      this.recorder.recordConnectionGap(reason, now);
       this._closeWsInstance(keep);
-      this._scheduleReconnect("ws_heartbeat_timeout");
-    });
-
-    keep.addEventListener("e", () => {
-      if (awaitLiveAck) {
-        clearTimeout(ackTimeout);
-        liveReject(new Error("Candidate WS transport error before live ack"));
+      const secrets = this.credManager.getSecretsForRedaction();
+      const closeReason = rawClose?.reason ? redactSecrets(String(rawClose.reason), secrets) : null;
+      const errCode = rawError?.error?.code || rawError?.error?.cause?.code || rawError?.code || "";
+      const errMsg = rawError?.message || rawError?.error?.message || rawError?.error?.cause?.message || "";
+      let transportError = null;
+      if (errCode || errMsg) {
+        const rawText =
+          errCode && errMsg
+            ? String(errMsg).includes(String(errCode))
+              ? String(errMsg)
+              : `${errCode}: ${errMsg}`
+            : String(errCode || errMsg);
+        transportError = redactSecrets(rawText, secrets);
       }
-      if (gen !== this.generationId || this.stopped || keep._retiringForHandoff) return;
-      this.wsConnected = false;
-      this.wsDisconnectedSinceMs = this.nowFn();
-      this.recorder.recordConnectionGap("ws_error", this.nowFn());
-    });
-
-    keep.addEventListener("close", () => {
-      if (awaitLiveAck) {
-        clearTimeout(ackTimeout);
-        liveReject(new Error("Candidate WS closed before live ack"));
-      }
-      if (gen !== this.generationId || this.stopped || keep._retiringForHandoff) return;
-      this.wsConnected = false;
-      this.wsDisconnectedSinceMs = this.nowFn();
-      this.recorder.recordConnectionGap("ws_closed", this.nowFn());
-      this._scheduleReconnect("ws_closed");
-    });
+      this._scheduleReconnect(reason, null, {
+        address,
+        transport_opened: transportOpened,
+        welcome_received: authAcceptedSeen,
+        last_heartbeat_age_ms: lastHeartbeatReplyMs === null ? null : now - lastHeartbeatReplyMs,
+        close_code: rawClose?.code ?? null,
+        close_reason: closeReason,
+        was_clean: rawClose?.wasClean ?? null,
+        transport_error: transportError,
+      });
+    };
+    // The SDK synchronously emits close before its more specific timeout or error event.
+    keep.addEventListener("close", () => queueMicrotask(() => finishDisconnect("ws_closed")));
+    keep.addEventListener("timeout", () => finishDisconnect("ws_heartbeat_timeout"));
+    keep.addEventListener("e", () => finishDisconnect("ws_error"));
 
     if (awaitLiveAck) {
       try {
@@ -884,6 +909,7 @@ export class LiveCollectorDaemon {
       this.activeWs = res.keep;
       return res;
     } catch (err) {
+      if (this.stopped || gen !== this.generationId) return null;
       if (err instanceof BilibiliRiskControlError) {
         this.wbiKeys = null;
         const cooldownMs = (err.retryAfterSec || 240) * 1000;

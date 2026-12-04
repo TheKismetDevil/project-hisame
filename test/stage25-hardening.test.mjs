@@ -327,6 +327,72 @@ function createBilibiliMockFetch({
 // 1. Real child-process daemon stays alive past reconnect backoff & exits 0
 // ---------------------------------------------------------------------------
 
+test("one retry per failed socket preserves the SDK cause and the start of the outage", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-sdk-timeout-"));
+  const sockets = [];
+  const retries = [];
+  const daemon = new LiveCollectorDaemon({
+    config: makeTempEnvConfig(tmpDir),
+    fetchImpl: createBilibiliMockFetch().fetchImpl,
+    createWebSocket: (addr) => new MockWebSocket(addr, sockets),
+    logger: {
+      info() {}, error() {},
+      warn(msg, details) { if (details?.delay_ms !== undefined) retries.push(details); },
+    },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  await daemon.connectOnce();
+  sockets[0].simulateOpen();
+  sockets[0].simulateWelcome();
+  sockets[0].simulateHeartbeatReply();
+  await new Promise(setImmediate);
+  assert.equal(daemon.wsConnected, true);
+
+  // Exercise the installed SDK watchdog, including its synchronous close-before-timeout.
+  t.mock.timers.tick(45_000);
+  await new Promise(setImmediate);
+  assert.equal(retries.length, 1);
+  assert.equal(retries[0].attempt, 1);
+  assert.equal(retries[0].reason, "ws_heartbeat_timeout");
+  assert.equal(retries[0].last_heartbeat_age_ms, 45_000);
+  assert.equal(daemon.recorder.activeGapReason, "ws_heartbeat_timeout");
+  const gapStart = daemon.wsDisconnectedSinceMs;
+
+  await daemon.connectOnce();
+  t.mock.timers.tick(100);
+  sockets[1].dispatchEvent(new CloseEvent("close", { code: 1006, reason: "edge recycle", wasClean: false }));
+  await new Promise(setImmediate);
+  assert.equal(retries.length, 2);
+  assert.equal(retries[1].reason, "ws_closed");
+  assert.equal(retries[1].close_code, 1006);
+  assert.equal(retries[1].close_reason, "edge recycle");
+  assert.equal(retries[1].transport_error, null);
+  assert.equal(retries[1].transport_opened, false);
+  assert.equal(retries[1].last_heartbeat_age_ms, null);
+  assert.equal(daemon.wsDisconnectedSinceMs, gapStart);
+
+  await daemon.connectOnce();
+  const errDetail = {
+    message: "connect ETIMEDOUT",
+    error: Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" }),
+  };
+  const errEvent =
+    typeof ErrorEvent === "function"
+      ? new ErrorEvent("error", errDetail)
+      : Object.assign(new Event("error"), errDetail);
+  sockets[2].dispatchEvent(errEvent);
+  await new Promise(setImmediate);
+  assert.equal(retries.length, 3);
+  assert.equal(retries[2].attempt, 3);
+  assert.equal(retries[2].reason, "ws_error");
+  assert.equal(retries[2].transport_error, "connect ETIMEDOUT");
+  assert.equal(retries[2].close_reason, null);
+});
+
 test("child process daemon survives initial getDanmuInfo failure, retries attempt #2, and shuts down cleanly", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-s25-child-"));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
