@@ -2196,10 +2196,33 @@ async function runCli() {
   await daemon.start();
 }
 
-const isMain =
-  Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isMain) {
+function normalizeEntryPath(filePath) {
+  const resolved = path.resolve(String(filePath));
+  let canonical = resolved;
+  try {
+    canonical = fs.realpathSync(resolved);
+  } catch {
+    // Fallback to resolved path if realpath is unavailable
+  }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+export function isMainEntryModule({
+  moduleUrl = import.meta.url,
+  argv1 = process.argv[1],
+  pmExecPath = process.env.pm_exec_path,
+} = {}) {
+  const selfPath = normalizeEntryPath(fileURLToPath(moduleUrl));
+  if (Boolean(argv1) && normalizeEntryPath(argv1) === selfPath) {
+    return true;
+  }
+  if (Boolean(pmExecPath) && normalizeEntryPath(pmExecPath) === selfPath) {
+    return true;
+  }
+  return false;
+}
+
+if (isMainEntryModule()) {
   runCli().catch((err) => {
     process.stderr.write(`Fatal collector error: ${err.message}\n`);
     process.exit(1);

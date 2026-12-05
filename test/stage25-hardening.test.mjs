@@ -15,6 +15,7 @@ import {
   LiveCollectorDaemon,
   LockContentionError,
   inspectBilibiliFrameWelcome,
+  isMainEntryModule,
 } from "../src/main.mjs";
 import {
   SessionRecorder,
@@ -505,6 +506,205 @@ process.on("message", (msg) => {
   }
 
   assert.ok(attempts >= 2, `Expected >=2 getDanmuInfo attempts while alive, got ${attempts}`);
+
+  if (process.platform === "win32") {
+    child.send("SIGINT");
+  } else {
+    child.kill("SIGINT");
+  }
+  const done = await Promise.race([
+    exitPromise,
+    new Promise((_, rej) => setTimeout(() => rej(new Error("Child failed to exit on SIGINT")), 5000)),
+  ]);
+  assert.equal(done.code, 0, `Expected clean exit 0, got code=${done.code}, stderr=${stderrBuf}`);
+});
+
+test("isMainEntryModule recognizes direct execution and PM2 pm_exec_path wrapper while rejecting library imports", () => {
+  const mainUrl = pathToFileURL(MAIN_MJS_PATH).href;
+  assert.equal(
+    isMainEntryModule({ moduleUrl: mainUrl, argv1: MAIN_MJS_PATH, pmExecPath: undefined }),
+    true
+  );
+  assert.equal(
+    isMainEntryModule({
+      moduleUrl: mainUrl,
+      argv1: "/usr/lib/node_modules/pm2/lib/ProcessContainerFork.js",
+      pmExecPath: MAIN_MJS_PATH,
+    }),
+    true
+  );
+  assert.equal(
+    isMainEntryModule({
+      moduleUrl: mainUrl,
+      argv1: "/usr/lib/node_modules/pm2/lib/ProcessContainerFork.js",
+      pmExecPath: path.join(COLLECTOR_DIR, "src", "replay.mjs"),
+    }),
+    false
+  );
+  assert.equal(
+    isMainEntryModule({
+      moduleUrl: mainUrl,
+      argv1: path.join(COLLECTOR_DIR, "test", "stage25-hardening.test.mjs"),
+      pmExecPath: undefined,
+    }),
+    false
+  );
+  assert.equal(
+    isMainEntryModule({ moduleUrl: mainUrl, argv1: "", pmExecPath: "" }),
+    false
+  );
+});
+
+test("child process launched via PM2-style ProcessContainerFork wrapper starts daemon, prints logs, and serves /health", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-s25-pm2-"));
+  let exited = false;
+  let child = null;
+  let exitPromise = null;
+  t.after(async () => {
+    if (child && !exited) {
+      try {
+        child.kill("SIGKILL");
+        await exitPromise;
+      } catch {
+        // ignore cleanup kill failure
+      }
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const credFile = path.join(tmpDir, "credentials", "credentials.json");
+  saveCredentialsAtomic(credFile, {
+    SESSDATA: "pm2_sess",
+    bili_jct: "pm2_jct",
+    DedeUserID: "88887777",
+    buvid3: "pm2_buvid",
+  });
+
+  const preloadPath = path.join(tmpDir, "preload-mock.mjs");
+  fs.writeFileSync(
+    preloadPath,
+    `globalThis.fetch = async (url) => {
+  const s = String(url);
+  if (s.includes("/x/web-interface/nav")) {
+    return new Response(JSON.stringify({
+      code: 0,
+      data: {
+        isLogin: true, mid: 88887777, uname: "Pm2Test",
+        wbi_img: {
+          img_url: "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+          sub_url: "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+        },
+      },
+    }), { status: 200 });
+  }
+  if (s.includes("/x/passport-login/web/cookie/info")) {
+    return new Response(JSON.stringify({ code: 0, data: { refresh: false } }), { status: 200 });
+  }
+  if (s.includes("/room/v1/Room/get_info")) {
+    return new Response(JSON.stringify({
+      code: 0,
+      data: {
+        room_id: 1907445415, uid: 3707022289668908, live_status: 0,
+        live_time: "0000-00-00 00:00:00", title: "Pm2WrapperTest", area_name: "聊天",
+      },
+    }), { status: 200 });
+  }
+  return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+};
+process.on("message", (msg) => {
+  if (msg === "SIGINT") {
+    process.emit("SIGINT", "SIGINT");
+  }
+});
+`,
+    "utf8"
+  );
+
+  const fakePm2Wrapper = path.join(tmpDir, "ProcessContainerFork.mjs");
+  fs.writeFileSync(
+    fakePm2Wrapper,
+    `import { pathToFileURL } from "node:url";
+await import(pathToFileURL(process.env.pm_exec_path).href);
+`,
+    "utf8"
+  );
+
+  child = spawn(
+    process.execPath,
+    ["--import", pathToFileURL(preloadPath).href, fakePm2Wrapper],
+    {
+      cwd: COLLECTOR_DIR,
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+      env: {
+        ...process.env,
+        pm_exec_path: MAIN_MJS_PATH,
+        ROOM_ID: "1907445415",
+        STREAMER_UID: "3707022289668908",
+        RECORDER_ID: "pm2-test",
+        DATA_DIR: path.join(tmpDir, "data"),
+        CREDENTIALS_FILE: credFile,
+        GITHUB_PR_ENABLED: "false",
+        AUTO_CONNECT: "false",
+        HTTP_API_ENABLED: "true",
+        HTTP_HOST: "127.0.0.1",
+        HTTP_PORT: "0",
+        POLL_INTERVAL_SEC: "60",
+      },
+    }
+  );
+
+  let exitCode = null;
+  let stdoutRem = "";
+  let stderrBuf = "";
+  const logRecords = [];
+  child.stdout.on("data", (d) => {
+    stdoutRem += d.toString();
+    const lines = stdoutRem.split(/\r?\n/);
+    stdoutRem = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        logRecords.push(JSON.parse(trimmed));
+      } catch {
+        // ignore non-JSON output lines
+      }
+    }
+  });
+  child.stderr.on("data", (d) => {
+    stderrBuf += d.toString();
+  });
+  exitPromise = new Promise((resolve) => {
+    child.once("exit", (code, signal) => {
+      exited = true;
+      exitCode = code;
+      resolve({ code, signal });
+    });
+  });
+
+  const deadline = Date.now() + 8000;
+  let httpLog = null;
+  while (Date.now() < deadline) {
+    assert.equal(exited, false, `Child exited prematurely with code=${exitCode}; stderr=${stderrBuf}`);
+    httpLog = logRecords.find((r) => r.msg === "Started local loopback health/admin HTTP server.");
+    if (httpLog) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
+  assert.ok(httpLog, `Expected HTTP startup log, got logs=${JSON.stringify(logRecords)}; stderr=${stderrBuf}`);
+  assert.ok(
+    logRecords.some((r) => r.msg === "Bilibili startup auth verified."),
+    "Expected Bilibili startup auth verified log"
+  );
+  const actualPort = Number(httpLog.extra?.port);
+  assert.ok(Number.isInteger(actualPort) && actualPort > 0, `Invalid actualPort=${actualPort}`);
+
+  const healthResp = await fetch(`http://127.0.0.1:${actualPort}/health`);
+  assert.equal(healthResp.status, 200);
+  const health = await healthResp.json();
+  assert.equal(health.status, "ok");
+  assert.equal(health.recorder_id, "pm2-test");
+  assert.equal(health.room_id, 1907445415);
 
   if (process.platform === "win32") {
     child.send("SIGINT");
