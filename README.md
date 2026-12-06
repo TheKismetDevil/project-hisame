@@ -17,14 +17,12 @@ A **24×7 standalone Bilibili live-room collector** built on **Node.js 24 ESM**,
 - **Bilibili Cookie (Recommended)**: A **Bilibili alt-account** browser cookie header (anonymous mode masks viewer UIDs; an alt account is only used for read-only stream monitoring).
 - **GitHub Account (Optional, for crowdsourced PRs)**: Needed only if you want sealed sessions automatically submitted to [`TheKismetDevil/project-hisame-assets`](https://github.com/TheKismetDevil/project-hisame-assets). Skip Step 1 if you only want local files.
 
-### Step 1: Fork the Data Repo & Create a Fine-grained PAT (Skip for Local-Only Capture)
+### Step 1: Fork the Data Repo & Create a Classic PAT (Skip for Local-Only Capture)
 
 1. Open [`TheKismetDevil/project-hisame-assets`](https://github.com/TheKismetDevil/project-hisame-assets) and click **Fork** to create `<your-github-username>/project-hisame-assets`.
-2. In GitHub `Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens -> Generate new token`:
-   - **Repository access**: Choose **Only select repositories** -> `<your-github-username>/project-hisame-assets` (no write access to upstream is needed).
-   - **Permissions -> Repository permissions**:
-     - `Contents`: **Read and write**
-     - `Pull requests`: **Read and write**
+2. In GitHub `Settings -> Developer settings -> Personal access tokens -> Tokens (classic) -> Generate new token (classic)`:
+   - Expand `repo` and check **ONLY `public_repo`** (do **not** check the parent `repo` box so private repositories remain untouched).
+   - > **Why Classic PAT instead of Fine-grained PAT?** GitHub's Fine-grained PATs cannot open cross-fork pull requests against another user's public upstream repository (the PR creation call fails with `HTTP 403`). A Classic PAT with only `public_repo` allows committing to your public fork and opening PRs to the public upstream repo.
 3. Copy the token and keep it strictly in your local `.env` (`.gitignore` already excludes `.env`; **never commit real tokens to Git**).
 
 ### Step 2: Clone & Install Dependencies
@@ -60,7 +58,7 @@ HTTP_ADMIN_TOKEN=
 # 4. Auto-submit sealed captures via PR (keep GITHUB_PR_ENABLED=false for local-only storage)
 GITHUB_PR_ENABLED=true
 GITHUB_FORK_REPO=<your-github-username>/project-hisame-assets
-GITHUB_TOKEN=<your_fine_grained_pat>
+GITHUB_TOKEN=<your_classic_public_repo_pat>
 ```
 
 > **Docker Compose note**: [`docker-compose.yml`](./docker-compose.yml) mounts `./data` -> `/app/data` and `./credentials` -> `/app/credentials`. Inside Docker, update `.env` to `DATA_DIR=/app/data` and `CREDENTIALS_FILE=/app/credentials/credentials.json`.
@@ -267,8 +265,8 @@ In GitHub `Settings -> Branches` (or `Rules -> Rulesets`), enable for `main`:
 
 [src/pr-submitter.mjs](./src/pr-submitter.mjs) creates an atomic single commit via GitHub Git Data API (`blobs -> tree -> commit -> non-force fast-forward PATCH`) on branch `capture/<session_dir>-<recorder_id>` targeting `GITHUB_BASE_BRANCH=main` (never `raw_events.jsonl`, credentials, or `force: true`; idempotent retries skip identical commits; foreign modifications outside the capture prefix raise `PrBranchConflictError`).
 
-- **Maintainer same-repo mode**: Set `GITHUB_UPSTREAM_REPO` and `GITHUB_FORK_REPO` both to `TheKismetDevil/project-hisame-assets` with a Fine-grained PAT scoped to that repo (`Contents: Read and write`, `Pull requests: Read and write`).
-- **Contributor fork mode**: Collector syncs `<fork>@main` via `/merge-upstream` (`PrForkConflictError` on conflict), commits to `<fork>:capture/...`, and opens a cross-repo PR to `TheKismetDevil/project-hisame-assets@main` for maintainer review & merge.
+- **Maintainer same-repo mode**: Set `GITHUB_UPSTREAM_REPO` and `GITHUB_FORK_REPO` both to `TheKismetDevil/project-hisame-assets` with a **Fine-grained PAT** scoped to that repo (`Contents: Read and write`, `Pull requests: Read and write`).
+- **Contributor fork mode**: Contributors run against their own fork using a **Classic PAT with ONLY `public_repo`** (Fine-grained PATs fail with `HTTP 403` on cross-account upstream PRs); the collector syncs `<fork>@main` via `/merge-upstream` (`PrForkConflictError` on conflict), commits to `<fork>:capture/...`, and opens a cross-repo PR to `TheKismetDevil/project-hisame-assets@main` for maintainer review & merge.
 
 ---
 

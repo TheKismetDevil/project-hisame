@@ -68,6 +68,8 @@ function makeGitHubDataMock({
   compareStatus = "ahead",
   mergeUpstreamStatus = 200,
   failOnBlobIdx = -1,
+  createPrStatus = 201,
+  createPrJson = null,
 } = {}) {
   const apiCalls = [];
   let blobCounter = 0;
@@ -131,6 +133,11 @@ function makeGitHubDataMock({
       return new Response(JSON.stringify([]), { status: 200 });
     }
     if (url.endsWith("/pulls") && method === "POST") {
+      if (createPrStatus !== 201) {
+        return new Response(JSON.stringify(createPrJson || { message: "Forbidden" }), {
+          status: createPrStatus,
+        });
+      }
       return new Response(JSON.stringify({ number: 42, html_url: "https://github.com/org/repo/pull/42" }), { status: 201 });
     }
     return new Response("{}", { status: 404 });
@@ -235,6 +242,16 @@ test("preparePrBundle & submitSessionPr use Git Data API atomic single commit, s
     await assert.rejects(
       () => submitSessionPr(sessDir, cfg, { fetchImpl: mForkConflict.mockFetch, logger: { info() {}, warn() {}, error() {} } }),
       PrForkConflictError
+    );
+
+    // 7. Cross-fork PR 403 surfaces GitHub message + Classic public_repo PAT hint
+    const mPr403 = makeGitHubDataMock({
+      createPrStatus: 403,
+      createPrJson: { message: "Resource not accessible by personal access token" },
+    });
+    await assert.rejects(
+      () => submitSessionPr(sessDir, cfg, { fetchImpl: mPr403.mockFetch, logger: { info() {}, warn() {}, error() {} } }),
+      /HTTP 403.*Resource not accessible by personal access token.*public_repo/
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

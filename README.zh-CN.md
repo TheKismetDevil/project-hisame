@@ -17,14 +17,12 @@
 - **B 站账号 Cookie（强烈推荐）**：准备一个 **B 站小号** 的网页端 Cookie（匿名模式会对用户 UID 打码，不利于弹幕归档；小号仅用于只读监听弹幕）。
 - **GitHub 账号（可选，用于众包自动提 PR）**：如希望下播后自动把采集包提交到公开数据仓 [`TheKismetDevil/project-hisame-assets`](https://github.com/TheKismetDevil/project-hisame-assets)，需准备 GitHub 账号；若仅本地自存，可跳过第 1 步。
 
-### 第 1 步：Fork 数据仓并生成 GitHub Fine-grained PAT（仅本地留存可跳过）
+### 第 1 步：Fork 数据仓并生成 GitHub Classic PAT（仅本地留存可跳过）
 
 1. 打开 [`TheKismetDevil/project-hisame-assets`](https://github.com/TheKismetDevil/project-hisame-assets) 点击右上角 **Fork**，得到你自己的 Fork 仓库 `<your-github-username>/project-hisame-assets`。
-2. 进入你的 GitHub `Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens -> Generate new token`：
-   - **Repository access**：仅选择 **Only select repositories** -> `<your-github-username>/project-hisame-assets`（不需要对上游仓库有任何写权限）。
-   - **Permissions -> Repository permissions**：
-     - `Contents`: **Read and write**
-     - `Pull requests`: **Read and write**
+2. 进入你的 GitHub `Settings -> Developer settings -> Personal access tokens -> Tokens (classic) -> Generate new token (classic)`：
+   - 在权限树中展开 `repo`，**只勾选子项 `public_repo`**（**不要**勾选整个 `repo`，因此不会触碰你账号下的任何私有仓库）。
+   - > **为什么用 Classic PAT 而不是 Fine-grained PAT？** GitHub 的 Fine-grained PAT 无法对他人名下的公开上游仓库发起跨仓 PR（会在创建 PR 时报 `HTTP 403`）；而 Classic PAT 仅勾 `public_repo` 即可安全地往你的公开 Fork 写分支并向上游公开仓提 PR。
 3. 复制生成的 Token（仅本地保存在 `.env` 中，`.gitignore` 已忽略 `.env`，**切勿提交到 Git**）。
 
 ### 第 2 步：拉取代码并安装依赖
@@ -60,7 +58,7 @@ HTTP_ADMIN_TOKEN=
 # 4. 自动向公开数据仓提交 PR（若仅本地保存请保持 GITHUB_PR_ENABLED=false）
 GITHUB_PR_ENABLED=true
 GITHUB_FORK_REPO=<your-github-username>/project-hisame-assets
-GITHUB_TOKEN=<your_fine_grained_pat>
+GITHUB_TOKEN=<your_classic_public_repo_pat>
 ```
 
 > **Docker Compose 用户注意**：[`docker-compose.yml`](./docker-compose.yml) 将宿主机 `./data` 与 `./credentials` 分别挂载到容器 `/app/data` 和 `/app/credentials`，若用 Docker 启动请把 `.env` 中的路径改为：
@@ -280,7 +278,7 @@ git push -u origin main
 
 采集器通过 [src/pr-submitter.mjs](./src/pr-submitter.mjs) 调用 **GitHub Git Data API 单次原子提交**（`blobs -> tree -> commit -> 非强制快进 PATCH`）向 `GITHUB_BASE_BRANCH=main` 发起基于 **`capture/<session_dir>-<recorder_id>`** 分支的 PR（严禁上传 `raw_events.jsonl`、凭证或非 `100644` 文件，绝不 `force: true` 强推；同内容重试自动跳过；分支被他人修改前缀外文件会抛出 `PrBranchConflictError` 拒绝覆盖）。
 
-- **维护者同仓模式（模式 A）**：持有 `TheKismetDevil/project-hisame-assets` 写权限时，PAT 仅授予该仓库 `Contents: Read and write` 与 `Pull requests: Read and write`，并在 `.env` 中把上下游设成同一仓库：
+- **维护者同仓模式（模式 A）**：持有 `TheKismetDevil/project-hisame-assets` 写权限时，可使用 **Fine-grained PAT**（仅授予该仓库 `Contents: Read and write` 与 `Pull requests: Read and write`），并在 `.env` 中把上下游设成同一仓库：
   ```env
   RECORDER_ID=vps-main
   GITHUB_PR_ENABLED=true
@@ -289,7 +287,7 @@ git push -u origin main
   GITHUB_BASE_BRANCH=main
   GITHUB_TOKEN=<your_fine_grained_pat>
   ```
-- **众包协作者跨仓模式（模式 B）**：协作者在自己账号 Fork 仓库上运行，采集器先调用 `/merge-upstream` 将 Fork `main` 与上游对齐（有冲突则抛 `PrForkConflictError` 中止），再推送到 Fork 的 `capture/...` 分支并向 `upstream:main` 发跨仓 PR。维护者确认 `validate` 绿勾后点击 **Merge pull request** 即可。
+- **众包协作者跨仓模式（模式 B）**：协作者在自己账号 Fork 仓库上运行（需使用仅勾 `public_repo` 的 **Classic PAT**，因为 Fine-grained PAT 无法向他人名下公开上游仓开 PR），采集器先调用 `/merge-upstream` 将 Fork `main` 与上游对齐（有冲突则抛 `PrForkConflictError` 中止），再推送到 Fork 的 `capture/...` 分支并向 `upstream:main` 发跨仓 PR。维护者确认 `validate` 绿勾后点击 **Merge pull request** 即可。
 
 ---
 

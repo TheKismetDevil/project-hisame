@@ -193,6 +193,17 @@ async function githubJson(url, token, { fetchImpl = fetch, method = "GET", body 
   return { ok: resp.ok, status: resp.status, json };
 }
 
+function formatGithubApiError(res) {
+  const parts = [];
+  if (res?.json?.message) parts.push(String(res.json.message));
+  if (Array.isArray(res?.json?.errors) && res.json.errors.length > 0) {
+    const first = res.json.errors[0];
+    const detail = typeof first === "string" ? first : first?.message || first?.code;
+    if (detail && !parts.includes(String(detail))) parts.push(String(detail));
+  }
+  return parts.length > 0 ? ` (${parts.join("; ")})` : "";
+}
+
 export async function submitSessionPr(
   sessionDir,
   config,
@@ -238,7 +249,9 @@ export async function submitSessionPr(
     { fetchImpl }
   );
   if (!refRes.ok || !refRes.json?.object?.sha) {
-    throw new Error(`Failed to fetch upstream ref ${upstream}@${baseBranch}: HTTP ${refRes.status}`);
+    throw new Error(
+      `Failed to fetch upstream ref ${upstream}@${baseBranch}: HTTP ${refRes.status}${formatGithubApiError(refRes)}`
+    );
   }
   const baseSha = refRes.json.object.sha;
 
@@ -246,7 +259,9 @@ export async function submitSessionPr(
     fetchImpl,
   });
   if (!baseCommitRes.ok || !baseCommitRes.json?.tree?.sha) {
-    throw new Error(`Failed to fetch upstream base commit tree for ${baseSha}: HTTP ${baseCommitRes.status}`);
+    throw new Error(
+      `Failed to fetch upstream base commit tree for ${baseSha}: HTTP ${baseCommitRes.status}${formatGithubApiError(baseCommitRes)}`
+    );
   }
   const baseTreeSha = baseCommitRes.json.tree.sha;
 
@@ -271,7 +286,9 @@ export async function submitSessionPr(
       fetchImpl,
     });
     if (!headCommitRes.ok || !headCommitRes.json?.tree?.sha) {
-      throw new Error(`Failed fetching existing fork branch commit ${parentSha}: HTTP ${headCommitRes.status}`);
+      throw new Error(
+        `Failed fetching existing fork branch commit ${parentSha}: HTTP ${headCommitRes.status}${formatGithubApiError(headCommitRes)}`
+      );
     }
     parentTreeSha = headCommitRes.json.tree.sha;
 
@@ -316,7 +333,9 @@ export async function submitSessionPr(
       }
     }
   } else if (existingBranchRes.status !== 404) {
-    throw new Error(`Failed checking fork branch ${bundle.branchName}: HTTP ${existingBranchRes.status}`);
+    throw new Error(
+      `Failed checking fork branch ${bundle.branchName}: HTTP ${existingBranchRes.status}${formatGithubApiError(existingBranchRes)}`
+    );
   }
 
   // 4. Atomic Git Data API single commit (blobs -> tree -> commit -> fast-forward ref)
@@ -332,8 +351,9 @@ export async function submitSessionPr(
         },
       });
       if (!blobRes.ok || !blobRes.json?.sha) {
-        const msgSuffix = blobRes.json?.message ? ` (${blobRes.json.message})` : "";
-        throw new Error(`Failed creating git blob for ${file.repoPath}: HTTP ${blobRes.status}${msgSuffix}`);
+        throw new Error(
+          `Failed creating git blob for ${file.repoPath}: HTTP ${blobRes.status}${formatGithubApiError(blobRes)}`
+        );
       }
       treeEntries.push({
         path: file.repoPath,
@@ -352,7 +372,9 @@ export async function submitSessionPr(
       },
     });
     if (!newTreeRes.ok || !newTreeRes.json?.sha) {
-      throw new Error(`Failed creating git tree on ${fork}: HTTP ${newTreeRes.status}`);
+      throw new Error(
+        `Failed creating git tree on ${fork}: HTTP ${newTreeRes.status}${formatGithubApiError(newTreeRes)}`
+      );
     }
 
     const newCommitRes = await githubJson(`${apiBase}/repos/${fork}/git/commits`, gh.token, {
@@ -365,7 +387,9 @@ export async function submitSessionPr(
       },
     });
     if (!newCommitRes.ok || !newCommitRes.json?.sha) {
-      throw new Error(`Failed creating git commit on ${fork}: HTTP ${newCommitRes.status}`);
+      throw new Error(
+        `Failed creating git commit on ${fork}: HTTP ${newCommitRes.status}${formatGithubApiError(newCommitRes)}`
+      );
     }
     const newCommitSha = newCommitRes.json.sha;
 
@@ -379,7 +403,9 @@ export async function submitSessionPr(
         },
       });
       if (!createRefRes.ok) {
-        throw new Error(`Failed creating fork branch ${bundle.branchName}: HTTP ${createRefRes.status}`);
+        throw new Error(
+          `Failed creating fork branch ${bundle.branchName}: HTTP ${createRefRes.status}${formatGithubApiError(createRefRes)}`
+        );
       }
     } else {
       // Strictly non-force fast-forward update onto parentSha!
@@ -393,7 +419,9 @@ export async function submitSessionPr(
         }
       );
       if (!updRes.ok) {
-        throw new Error(`Failed fast-forwarding fork branch ${bundle.branchName}: HTTP ${updRes.status}`);
+        throw new Error(
+          `Failed fast-forwarding fork branch ${bundle.branchName}: HTTP ${updRes.status}${formatGithubApiError(updRes)}`
+        );
       }
     }
   }
@@ -422,7 +450,13 @@ export async function submitSessionPr(
       },
     });
     if (!createPrRes.ok) {
-      throw new Error(`Failed creating upstream PR on ${upstream}: HTTP ${createPrRes.status}`);
+      const hint =
+        createPrRes.status === 403 && fork !== upstream
+          ? " — GitHub Fine-grained PATs cannot open cross-fork PRs on another account's public repo; use a Classic PAT with 'public_repo' scope."
+          : "";
+      throw new Error(
+        `Failed creating upstream PR on ${upstream}: HTTP ${createPrRes.status}${formatGithubApiError(createPrRes)}${hint}`
+      );
     }
     prNumber = createPrRes.json?.number ?? null;
     prUrl = createPrRes.json?.html_url ?? null;
