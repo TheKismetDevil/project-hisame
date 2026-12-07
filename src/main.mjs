@@ -13,7 +13,7 @@ import {
   fetchRoomInfo,
   fetchWbiKeys,
 } from "./bilibili.mjs";
-import { createLogger, loadCollectorConfig, redactSecrets } from "./config.mjs";
+import { createLogger, formatErrorDetails, loadCollectorConfig, redactSecrets } from "./config.mjs";
 import { CredentialManager, parseCredentialsInput } from "./credentials.mjs";
 import { HostSelector, getHostCluster } from "./host-selector.mjs";
 import { submitSessionPr } from "./pr-submitter.mjs";
@@ -513,6 +513,8 @@ export class LiveCollectorDaemon {
     preparingGraceMs = 30_000,
     handoffOverlapMs = 50,
     liveAckTimeoutMs = 15_000,
+    liveReconnectMaxMs = 20_000,
+    idleReconnectMaxMs = 60_000,
     lockLeaseTtlMs = 45_000,
     crashHook = null,
   }) {
@@ -522,6 +524,8 @@ export class LiveCollectorDaemon {
     this.nowFn = nowFn;
     this.handoffOverlapMs = handoffOverlapMs;
     this.liveAckTimeoutMs = liveAckTimeoutMs;
+    this.liveReconnectMaxMs = liveReconnectMaxMs;
+    this.idleReconnectMaxMs = idleReconnectMaxMs;
 
     this.credManager = new CredentialManager({
       credentialsFile: config.credentialsFile,
@@ -579,7 +583,7 @@ export class LiveCollectorDaemon {
         } catch (err) {
           this.logger.error("Failed post-seal PR submission (captured files remain safe locally).", {
             session_dir: path.basename(sessionDir),
-            error: err.message,
+            ...formatErrorDetails(err, this.credManager.getSecretsForRedaction()),
           });
         }
       },
@@ -614,6 +618,8 @@ export class LiveCollectorDaemon {
     this.primaryAddress = null;
     this.primaryTelemetry = null;
     this._primaryDanmuBatch = null;
+    this._primaryReconnectMeta = null;
+    this._primaryConnecting = false;
 
     this.secondaryWs = null;
     this.secondaryGenerationId = 0;
@@ -623,6 +629,8 @@ export class LiveCollectorDaemon {
     this._secondaryDanmuBatch = null;
     this.secondaryReconnectTimer = null;
     this.secondaryBackoffAttempt = 0;
+    this._secondaryReconnectMeta = null;
+    this._secondaryConnecting = false;
 
     this.wsConnected = false;
     this.lastWsHeartbeatAtMs = null;
@@ -641,6 +649,7 @@ export class LiveCollectorDaemon {
     this.diagTimer = null;
     this.hostIndex = 0;
     this.lastRoomInfo = null;
+    this._consecutiveRoomPollErrors = 0;
 
     this._opChain = Promise.resolve();
     this._sighupRegistered = false;
@@ -678,12 +687,21 @@ export class LiveCollectorDaemon {
     return this.wbiKeys;
   }
 
-  async verifyAndPollRoom() {
-    const info = await fetchRoomInfo(this.config.roomId, {
-      fetchImpl: this.fetchImpl,
-      userAgent: this.config.userAgent,
-      creds: this.credManager.getEffectiveCreds(),
-    });
+  async verifyAndPollRoom({ wakePrimaryOnRecovery = false, wakeSecondaryOnRecovery = false } = {}) {
+    let info;
+    try {
+      info = await fetchRoomInfo(this.config.roomId, {
+        fetchImpl: this.fetchImpl,
+        userAgent: this.config.userAgent,
+        creds: this.credManager.getEffectiveCreds(),
+      });
+    } catch (err) {
+      this._consecutiveRoomPollErrors += 1;
+      throw err;
+    }
+    const prevPollErrors = this._consecutiveRoomPollErrors;
+    this._consecutiveRoomPollErrors = 0;
+
     this.lastRoomInfo = info;
     this.realRoomId = info.room_id || this.config.roomId;
 
@@ -710,6 +728,13 @@ export class LiveCollectorDaemon {
     this.recorder.setRoomId(this.realRoomId);
     await this.recorder.handleRoomInfo(info, this.nowFn());
     this.writeHealthFile();
+    if (prevPollErrors > 0 && (wakePrimaryOnRecovery || wakeSecondaryOnRecovery)) {
+      this._wakeSleepingReconnects({
+        wakePrimary: wakePrimaryOnRecovery,
+        wakeSecondary: wakeSecondaryOnRecovery,
+        recoveredAfterErrors: prevPollErrors,
+      });
+    }
     return info;
   }
 
@@ -785,6 +810,7 @@ export class LiveCollectorDaemon {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this._primaryReconnectMeta = null;
   }
 
   _clearSecondaryReconnectTimer() {
@@ -792,6 +818,167 @@ export class LiveCollectorDaemon {
       clearTimeout(this.secondaryReconnectTimer);
       this.secondaryReconnectTimer = null;
     }
+    this._secondaryReconnectMeta = null;
+  }
+
+  _computeReconnectDelayMs({ role, attempt, delayMsOverride = null, nowMs = this.nowFn() }) {
+    if (delayMsOverride !== null) {
+      const capMs = Math.max(0, Math.round(delayMsOverride));
+      return {
+        delayMs: capMs + Math.floor(Math.random() * 1000),
+        capMs,
+        staggered: false,
+      };
+    }
+
+    const isLiveCritical =
+      this.recorder.state === "LIVE" || this.recorder.state === "ENDING_GRACE";
+    const capMs = isLiveCritical ? this.liveReconnectMaxMs : this.idleReconnectMaxMs;
+    const baseDelay = Math.min(capMs, 2000 * Math.pow(2, Math.min(attempt, 5)));
+    let delayMs = baseDelay + Math.floor(Math.random() * 1000);
+    let staggered = false;
+
+    const siblingMeta =
+      role === "primary" ? this._secondaryReconnectMeta : this._primaryReconnectMeta;
+    if (
+      this.config.wsDualActive &&
+      siblingMeta &&
+      !siblingMeta.isRiskControl &&
+      !siblingMeta.isFastFailover &&
+      siblingMeta.dueAtMs > nowMs
+    ) {
+      const halfCycleMs = Math.min(Math.floor(capMs / 2), Math.max(1500, Math.floor(baseDelay / 2)));
+      const proposedDue = nowMs + delayMs;
+      if (Math.abs(proposedDue - siblingMeta.dueAtMs) < halfCycleMs) {
+        const earlierDelay = siblingMeta.dueAtMs - halfCycleMs - nowMs;
+        if (earlierDelay >= 2000) {
+          const jitterRoom = Math.min(500, Math.floor(earlierDelay - 2000));
+          delayMs =
+            Math.floor(earlierDelay) -
+            (jitterRoom > 0 ? Math.floor(Math.random() * jitterRoom) : 0);
+        } else {
+          delayMs =
+            Math.ceil(siblingMeta.dueAtMs + halfCycleMs - nowMs) +
+            Math.floor(Math.random() * 500);
+        }
+        delayMs = Math.max(2000, delayMs);
+        staggered = true;
+      }
+    }
+
+    return { delayMs, capMs, staggered };
+  }
+
+  _wakeSleepingReconnects({
+    wakePrimary = true,
+    wakeSecondary = true,
+    recoveredAfterErrors = 0,
+  } = {}) {
+    if (this.stopped || !this.config.autoConnect) {
+      return { wokePrimary: false, wokeSecondary: false };
+    }
+    const now = this.nowFn();
+    const canWake = (connected, connecting, timer, meta) =>
+      !connected &&
+      !connecting &&
+      timer !== null &&
+      meta !== null &&
+      !meta.isRiskControl &&
+      !meta.isFastFailover &&
+      meta.dueAtMs - now > 500;
+
+    const wakingPrimary = Boolean(
+      wakePrimary &&
+        canWake(
+          this.primaryConnected,
+          this._primaryConnecting,
+          this.reconnectTimer,
+          this._primaryReconnectMeta
+        )
+    );
+    const wakingSecondary = Boolean(
+      wakeSecondary &&
+        this.config.wsDualActive &&
+        canWake(
+          this.secondaryConnected,
+          this._secondaryConnecting,
+          this.secondaryReconnectTimer,
+          this._secondaryReconnectMeta
+        )
+    );
+
+    if (!wakingPrimary && !wakingSecondary) {
+      return { wokePrimary: false, wokeSecondary: false };
+    }
+
+    const primaryRemainingMs = wakingPrimary
+      ? Math.max(0, Math.round(this._primaryReconnectMeta.dueAtMs - now))
+      : null;
+    const secondaryRemainingMs = wakingSecondary
+      ? Math.max(0, Math.round(this._secondaryReconnectMeta.dueAtMs - now))
+      : null;
+
+    this.logger.info(
+      "Room/get_info recovered after poll failure; waking sleeping WS reconnect timers.",
+      {
+        recovered_after_errors: recoveredAfterErrors,
+        waking_primary: wakingPrimary,
+        waking_secondary: wakingSecondary,
+        primary_remaining_ms: primaryRemainingMs,
+        secondary_remaining_ms: secondaryRemainingMs,
+      }
+    );
+
+    if (wakingPrimary) {
+      this._clearReconnectTimer();
+      this.backoffAttempt = 0;
+      const expectedGen = this.generationId;
+      this._primaryReconnectMeta = {
+        reason: "poll_recovery_wake",
+        scheduledAtMs: now,
+        dueAtMs: now,
+        isRiskControl: false,
+        isFastFailover: true,
+      };
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this._primaryReconnectMeta = null;
+        if (this.stopped || expectedGen !== this.generationId) return;
+        void this.connectOnce().catch((err) => {
+          this.logger.error(
+            "Poll-recovery primary reconnect failed.",
+            formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+          );
+        });
+      }, 0);
+    }
+
+    if (wakingSecondary) {
+      this._clearSecondaryReconnectTimer();
+      this.secondaryBackoffAttempt = 0;
+      const expectedGen = this.secondaryGenerationId;
+      const secDelayMs = wakingPrimary ? 1500 : 0;
+      this._secondaryReconnectMeta = {
+        reason: "poll_recovery_wake",
+        scheduledAtMs: now,
+        dueAtMs: now + secDelayMs,
+        isRiskControl: false,
+        isFastFailover: true,
+      };
+      this.secondaryReconnectTimer = setTimeout(() => {
+        this.secondaryReconnectTimer = null;
+        this._secondaryReconnectMeta = null;
+        if (this.stopped || expectedGen !== this.secondaryGenerationId) return;
+        void this._connectSecondary().catch((err) => {
+          this.logger.error(
+            "Poll-recovery secondary reconnect failed.",
+            formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+          );
+        });
+      }, secDelayMs);
+    }
+
+    return { wokePrimary: wakingPrimary, wokeSecondary: wakingSecondary };
   }
 
   _scheduleFastFailover({ role = "primary", batch, nextAddress, reason, details = {} }) {
@@ -804,6 +991,14 @@ export class LiveCollectorDaemon {
     }
     const expectedGen = isPrimary ? this.generationId : this.secondaryGenerationId;
     const delayMs = 200;
+    const now = this.nowFn();
+    const meta = {
+      reason,
+      scheduledAtMs: now,
+      dueAtMs: now + delayMs,
+      isRiskControl: false,
+      isFastFailover: true,
+    };
 
     this.logger.warn("WS handshake failed before welcome; fast-failing over with current token.", {
       role,
@@ -817,42 +1012,63 @@ export class LiveCollectorDaemon {
     const timer = setTimeout(() => {
       if (isPrimary) {
         this.reconnectTimer = null;
+        this._primaryReconnectMeta = null;
         if (this.stopped || expectedGen !== this.generationId) return;
         void this.connectOnce({ reuseBatch: batch, addressOverride: nextAddress }).catch((err) => {
-          this.logger.error("Fast-failover connectOnce failed.", { error: err.message });
+          this.logger.error(
+            "Fast-failover connectOnce failed.",
+            formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+          );
         });
       } else {
         this.secondaryReconnectTimer = null;
+        this._secondaryReconnectMeta = null;
         if (this.stopped || expectedGen !== this.secondaryGenerationId) return;
         void this._connectSecondary({ reuseBatch: batch, addressOverride: nextAddress }).catch((err) => {
-          this.logger.error("Secondary fast-failover reconnect failed.", { error: err.message });
+          this.logger.error(
+            "Secondary fast-failover reconnect failed.",
+            formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+          );
         });
       }
     }, delayMs);
 
     if (isPrimary) {
       this.reconnectTimer = timer;
+      this._primaryReconnectMeta = meta;
     } else {
       this.secondaryReconnectTimer = timer;
+      this._secondaryReconnectMeta = meta;
     }
   }
 
   _scheduleReconnect(reason, delayMsOverride = null, details = {}) {
     if (this.stopped) return;
     this._clearReconnectTimer();
-    const baseDelay =
-      delayMsOverride !== null
-        ? delayMsOverride
-        : Math.min(60_000, 2000 * Math.pow(2, Math.min(this.backoffAttempt, 5)));
-    const jitter = Math.floor(Math.random() * 1000);
-    const delayMs = baseDelay + jitter;
+    const now = this.nowFn();
+    const { delayMs, capMs, staggered } = this._computeReconnectDelayMs({
+      role: "primary",
+      attempt: this.backoffAttempt,
+      delayMsOverride,
+      nowMs: now,
+    });
     this.backoffAttempt += 1;
     const expectedGen = this.generationId;
+    const isRiskControl = String(reason || "").startsWith("risk_control_");
+    this._primaryReconnectMeta = {
+      reason,
+      scheduledAtMs: now,
+      dueAtMs: now + delayMs,
+      isRiskControl,
+      isFastFailover: false,
+    };
 
     this.logger.warn("Scheduling WS reconnect with fresh getDanmuInfo token.", {
       role: "primary",
       reason,
       delay_ms: delayMs,
+      backoff_cap_ms: capMs,
+      staggered,
       attempt: this.backoffAttempt,
       generation_id: expectedGen,
       ...details,
@@ -861,9 +1077,13 @@ export class LiveCollectorDaemon {
     // Intentionally NOT .unref() so Node stays alive through reconnect backoff!
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
+      this._primaryReconnectMeta = null;
       if (this.stopped || expectedGen !== this.generationId) return;
       void this.connectOnce().catch((err) => {
-        this.logger.error("Reconnect attempt failed.", { error: err.message });
+        this.logger.error(
+          "Reconnect attempt failed.",
+          formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+        );
       });
     }, delayMs);
   }
@@ -871,19 +1091,30 @@ export class LiveCollectorDaemon {
   _scheduleSecondaryReconnect(reason, delayMsOverride = null, details = {}) {
     if (this.stopped || !this.config.wsDualActive) return;
     this._clearSecondaryReconnectTimer();
-    const baseDelay =
-      delayMsOverride !== null
-        ? delayMsOverride
-        : Math.min(60_000, 2000 * Math.pow(2, Math.min(this.secondaryBackoffAttempt, 5)));
-    const jitter = Math.floor(Math.random() * 1000);
-    const delayMs = baseDelay + jitter;
+    const now = this.nowFn();
+    const { delayMs, capMs, staggered } = this._computeReconnectDelayMs({
+      role: "secondary",
+      attempt: this.secondaryBackoffAttempt,
+      delayMsOverride,
+      nowMs: now,
+    });
     this.secondaryBackoffAttempt += 1;
     const expectedGen = this.secondaryGenerationId;
+    const isRiskControl = String(reason || "").startsWith("risk_control_");
+    this._secondaryReconnectMeta = {
+      reason,
+      scheduledAtMs: now,
+      dueAtMs: now + delayMs,
+      isRiskControl,
+      isFastFailover: false,
+    };
 
     this.logger.warn("Scheduling secondary WS reconnect with fresh getDanmuInfo token.", {
       role: "secondary",
       reason,
       delay_ms: delayMs,
+      backoff_cap_ms: capMs,
+      staggered,
       attempt: this.secondaryBackoffAttempt,
       generation_id: expectedGen,
       ...details,
@@ -891,9 +1122,13 @@ export class LiveCollectorDaemon {
 
     this.secondaryReconnectTimer = setTimeout(() => {
       this.secondaryReconnectTimer = null;
+      this._secondaryReconnectMeta = null;
       if (this.stopped || expectedGen !== this.secondaryGenerationId) return;
       void this._connectSecondary().catch((err) => {
-        this.logger.error("Secondary reconnect attempt failed.", { error: err.message });
+        this.logger.error(
+          "Secondary reconnect attempt failed.",
+          formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+        );
       });
     }, delayMs);
   }
@@ -1421,7 +1656,7 @@ export class LiveCollectorDaemon {
           cluster: telemetry.cluster,
           local_port: telemetry.localPort,
           welcome_rtt_ms: telemetry.welcomeRttMs,
-          disconnected_ms: isPrimary ? disconnectedMs : null,
+          disconnected_ms: disconnectedMs,
         }
       );
       this.writeHealthFile();
@@ -1503,6 +1738,7 @@ export class LiveCollectorDaemon {
     this._ensureDiagnosticsStarted();
     const gen = ++this._nextGenSeq;
     this.generationId = gen;
+    this._primaryConnecting = true;
     this._clearReconnectTimer();
     this._closeActiveWs();
 
@@ -1512,7 +1748,10 @@ export class LiveCollectorDaemon {
       if (reuseBatch) {
         danmuInfo = reuseBatch.danmuInfo;
       } else {
-        await this.verifyAndPollRoom();
+        await this.verifyAndPollRoom({
+          wakePrimaryOnRecovery: false,
+          wakeSecondaryOnRecovery: true,
+        });
         danmuInfo = (await this._fetchFreshDanmuInfo(effectiveCreds)).danmuInfo;
       }
 
@@ -1568,9 +1807,10 @@ export class LiveCollectorDaemon {
           effectiveCreds,
           reuseDanmuInfo: danmuInfo,
         }).catch((err) => {
-          this.logger.warn("Dual-WS initial secondary connect warning.", {
-            error: redactSecrets(err.message, this.credManager.getSecretsForRedaction()),
-          });
+          this.logger.warn(
+            "Dual-WS initial secondary connect warning.",
+            formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+          );
         });
       }
       return res;
@@ -1602,10 +1842,14 @@ export class LiveCollectorDaemon {
       this.logger.error("Failed connecting to Bilibili live room.", {
         role: "primary",
         generation_id: gen,
-        error: redactSecrets(err.message, this.credManager.getSecretsForRedaction()),
+        ...formatErrorDetails(err, this.credManager.getSecretsForRedaction()),
       });
       this._scheduleReconnect("connect_error");
       return null;
+    } finally {
+      if (gen === this.generationId) {
+        this._primaryConnecting = false;
+      }
     }
   }
 
@@ -1619,6 +1863,7 @@ export class LiveCollectorDaemon {
     this._ensureDiagnosticsStarted();
     const gen = ++this._nextGenSeq;
     this.secondaryGenerationId = gen;
+    this._secondaryConnecting = true;
     this._clearSecondaryReconnectTimer();
     this._closeSecondaryWs();
 
@@ -1707,10 +1952,14 @@ export class LiveCollectorDaemon {
       this.logger.warn("Secondary WebSocket connection failed.", {
         role: "secondary",
         generation_id: gen,
-        error: redactSecrets(err.message, this.credManager.getSecretsForRedaction()),
+        ...formatErrorDetails(err, this.credManager.getSecretsForRedaction()),
       });
       this._scheduleSecondaryReconnect("connect_error");
       return null;
+    } finally {
+      if (gen === this.secondaryGenerationId) {
+        this._secondaryConnecting = false;
+      }
     }
   }
 
@@ -1739,11 +1988,12 @@ export class LiveCollectorDaemon {
     try {
       danmuInfo = (await this._fetchFreshDanmuInfo(credsToUse)).danmuInfo;
     } catch (err) {
+      const errDetails = formatErrorDetails(err, this.credManager.getSecretsForRedaction());
       this.logger.warn("Failed fetching getDanmuInfo during hotSwapConnection; retaining existing healthy connection.", {
         reason,
-        error: redactSecrets(err.message, this.credManager.getSecretsForRedaction()),
+        ...errDetails,
       });
-      return { ok: false, error: err.message };
+      return { ok: false, error: errDetails.error };
     }
 
     const rankedCandidates = this.hostSelector.rankCandidates(danmuInfo.addresses, {
@@ -1842,9 +2092,10 @@ export class LiveCollectorDaemon {
         effectiveCreds: credsToUse,
         reuseDanmuInfo: danmuInfo,
       }).catch((err) => {
-        this.logger.warn("Dual-WS secondary refresh after hotSwap failed.", {
-          error: redactSecrets(err.message, this.credManager.getSecretsForRedaction()),
-        });
+        this.logger.warn(
+          "Dual-WS secondary refresh after hotSwap failed.",
+          formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+        );
       });
     }
 
@@ -2057,9 +2308,10 @@ export class LiveCollectorDaemon {
         this.recorder.setRoomId(this.realRoomId);
         await this.recorder.recoverStaleUnsealedSessions(initialRoomInfo, this.nowFn());
       } catch (err) {
-        this.logger.warn("Initial room probe / unsealed recovery warning; continuing startup.", {
-          error: err.message,
-        });
+        this.logger.warn(
+          "Initial room probe / unsealed recovery warning; continuing startup.",
+          formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+        );
       }
 
       for (const item of this.recorder.findSealedUnsubmittedSessions()) {
@@ -2075,7 +2327,7 @@ export class LiveCollectorDaemon {
         } catch (err) {
           this.logger.warn("Startup PR retry deferred.", {
             session_dir: item.meta.session_dir,
-            error: err.message,
+            ...formatErrorDetails(err, this.credManager.getSecretsForRedaction()),
           });
         }
       }
@@ -2094,8 +2346,14 @@ export class LiveCollectorDaemon {
       const pollMs = this.config.pollIntervalSec * 1000;
       this.pollTimer = setInterval(() => {
         if (this.stopped) return;
-        void this.verifyAndPollRoom().catch((err) => {
-          this.logger.warn("Room/get_info poll error.", { error: err.message });
+        void this.verifyAndPollRoom({
+          wakePrimaryOnRecovery: true,
+          wakeSecondaryOnRecovery: true,
+        }).catch((err) => {
+          this.logger.warn(
+            "Room/get_info poll error.",
+            formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+          );
         });
       }, pollMs);
 
@@ -2103,7 +2361,10 @@ export class LiveCollectorDaemon {
       this.cookieTimer = setInterval(() => {
         if (this.stopped) return;
         void this.checkAndRefreshCookiesNow().catch((err) => {
-          this.logger.error("Daily cookie refresh check error.", { error: err.message });
+          this.logger.error(
+            "Daily cookie refresh check error.",
+            formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+          );
         });
       }, cookieMs);
 
@@ -2112,7 +2373,10 @@ export class LiveCollectorDaemon {
           if (this.stopped) return;
           if (this.credManager.hasDiskCredentialsChanged()) {
             void this.reloadCredentialsFromDisk("file_watch").catch((err) => {
-              this.logger.warn("Credentials file watcher reload error.", { error: err.message });
+              this.logger.warn(
+                "Credentials file watcher reload error.",
+                formatErrorDetails(err, this.credManager.getSecretsForRedaction())
+              );
             });
           }
         }, this.config.credWatchIntervalSec * 1000);

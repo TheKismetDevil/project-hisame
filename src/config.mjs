@@ -222,6 +222,67 @@ export function redactSecrets(input, extraSecrets = []) {
   return out;
 }
 
+export function formatErrorDetails(err, secrets = []) {
+  const baseMsg = redactSecrets(String(err?.message || err || "unknown error"), secrets);
+  const visited = new Set();
+  const codes = [];
+  let syscall = null;
+  let causeMsg = null;
+
+  const walk = (node, depth, isRoot) => {
+    if (!node || typeof node !== "object" || depth > 5 || visited.has(node)) return;
+    visited.add(node);
+
+    if (typeof node.code === "string" && node.code && !codes.includes(node.code)) {
+      codes.push(node.code);
+    }
+    if (!syscall && typeof node.syscall === "string" && node.syscall) {
+      syscall = node.syscall;
+    }
+    if (!isRoot && typeof node.message === "string" && node.message.trim()) {
+      const cleaned = redactSecrets(node.message.trim(), secrets);
+      if (cleaned && cleaned !== baseMsg) {
+        causeMsg = cleaned;
+      }
+    }
+
+    if (Array.isArray(node.errors) && node.errors.length > 0) {
+      for (const subErr of node.errors) {
+        if (subErr && typeof subErr === "object" && typeof subErr.code === "string" && subErr.code) {
+          if (!codes.includes(subErr.code)) codes.push(subErr.code);
+        }
+      }
+      walk(node.errors[0], depth + 1, false);
+    }
+    if (node.cause) {
+      walk(node.cause, depth + 1, false);
+    }
+  };
+
+  if (err && typeof err === "object") {
+    walk(err, 0, true);
+  }
+
+  const code = codes.length > 1 ? codes.join(",") : codes[0] || null;
+  let error = baseMsg;
+  const causeSummary =
+    code && causeMsg
+      ? causeMsg.includes(code)
+        ? causeMsg
+        : `${code}: ${causeMsg}`
+      : causeMsg || code;
+  if (causeSummary && !baseMsg.includes(causeSummary)) {
+    error = `${baseMsg} (${causeSummary})`;
+  }
+
+  return {
+    error,
+    ...(code ? { error_code: code } : {}),
+    ...(syscall ? { error_syscall: syscall } : {}),
+    ...(causeMsg ? { error_cause: causeMsg } : {}),
+  };
+}
+
 function sanitizeLogValue(val, secrets) {
   if (val === null || val === undefined) return val;
   if (typeof val === "string") return redactSecrets(val, secrets);

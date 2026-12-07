@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DEFAULT_USER_AGENT, maskSecretValue } from "./config.mjs";
+import { DEFAULT_USER_AGENT, formatErrorDetails, maskSecretValue } from "./config.mjs";
 
 // Bilibili documented web cookie refresh RSA-OAEP public key
 export const BILIBILI_REFRESH_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
@@ -238,7 +238,7 @@ export async function checkNavAuth(creds, { fetchImpl = fetch, userAgent = DEFAU
       reason: "ok",
     };
   } catch (err) {
-    return { ok: false, reason: `request_error: ${err.message}` };
+    return { ok: false, reason: `request_error: ${formatErrorDetails(err).error}` };
   }
 }
 
@@ -278,7 +278,7 @@ export async function checkCookieInfo(creds, { fetchImpl = fetch, userAgent = DE
       message: body?.message || "Unexpected response",
     };
   } catch (err) {
-    return { status: "request_error", refresh: false, message: err.message };
+    return { status: "request_error", refresh: false, message: formatErrorDetails(err).error };
   }
 }
 
@@ -486,7 +486,8 @@ export class CredentialManager {
       this.logger?.warn(`confirm/refresh returned code=${body?.code} (${body?.message || ""}); keeping pending_confirm.`);
       return false;
     } catch (err) {
-      this.logger?.warn(`confirm/refresh network failure: ${err.message}`);
+      const details = formatErrorDetails(err, this.getSecretsForRedaction());
+      this.logger?.warn(`confirm/refresh network failure: ${details.error}`);
       return false;
     }
   }

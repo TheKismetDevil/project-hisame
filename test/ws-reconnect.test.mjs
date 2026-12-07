@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadCollectorConfig } from "../src/config.mjs";
+import { formatErrorDetails, loadCollectorConfig } from "../src/config.mjs";
 import { saveCredentialsAtomic } from "../src/credentials.mjs";
 import { LiveCollectorDaemon, ManagedKeepLiveWS } from "../src/main.mjs";
 import fs from "node:fs";
@@ -227,4 +227,383 @@ test("LiveCollectorDaemon re-fetches fresh getDanmuInfo key on reconnect, honors
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+function createControllableBilibiliFetch({
+  hosts = ["hw-sg-live-comet-01.chat.bilibili.com", "broadcastlv.chat.bilibili.com"],
+  shouldRoomFail = () => false,
+  shouldDanmuFail = () => false,
+  roomFailureError = () =>
+    Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(
+        new Error("Connect Timeout Error (attempted address: api.live.bilibili.com:443, timeout: 10000ms)"),
+        { code: "UND_ERR_CONNECT_TIMEOUT" }
+      ),
+    }),
+} = {}) {
+  let danmuCount = 0;
+  let roomCalls = 0;
+  const fetchImpl = async (url) => {
+    const s = String(url);
+    if (s.includes("/x/web-interface/nav")) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            isLogin: true,
+            mid: 88887777,
+            uname: "alt_user",
+            wbi_img: {
+              img_url: "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+              sub_url: "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("/room/v1/Room/get_info")) {
+      roomCalls += 1;
+      if (shouldRoomFail()) {
+        throw roomFailureError();
+      }
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            room_id: 1907445415,
+            uid: 3707022289668908,
+            live_status: 1,
+            live_time: "2026-12-07 21:05:01",
+            title: "Reconnect Optimization Test",
+            area_name: "虚拟日常",
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("/getDanmuInfo")) {
+      danmuCount += 1;
+      if (shouldDanmuFail()) {
+        return new Response("bad gateway", { status: 502 });
+      }
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            token: `fresh_key_${danmuCount}`,
+            host_list: hosts.map((host) => ({ host, wss_port: 443 })),
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("{}", { status: 404 });
+  };
+  return {
+    fetchImpl,
+    getDanmuCount: () => danmuCount,
+    getRoomCalls: () => roomCalls,
+  };
+}
+
+test("formatErrorDetails unwraps cause chains, AggregateError codes, circular causes, and redacts secrets", () => {
+  const timeoutErr = Object.assign(new TypeError("fetch failed"), {
+    cause: Object.assign(
+      new Error("Connect Timeout Error (attempted address: api.live.bilibili.com:443, timeout: 10000ms)"),
+      { code: "UND_ERR_CONNECT_TIMEOUT" }
+    ),
+  });
+  const d1 = formatErrorDetails(timeoutErr);
+  assert.equal(d1.error_code, "UND_ERR_CONNECT_TIMEOUT");
+  assert.match(d1.error_cause, /Connect Timeout Error/);
+  assert.match(d1.error, /^fetch failed \(UND_ERR_CONNECT_TIMEOUT: Connect Timeout Error/);
+
+  const dnsErr = Object.assign(new TypeError("fetch failed"), {
+    cause: Object.assign(new Error("getaddrinfo EAI_AGAIN api.live.bilibili.com"), {
+      code: "EAI_AGAIN",
+      syscall: "getaddrinfo",
+    }),
+  });
+  const d2 = formatErrorDetails(dnsErr);
+  assert.equal(d2.error_code, "EAI_AGAIN");
+  assert.equal(d2.error_syscall, "getaddrinfo");
+  assert.equal(d2.error, "fetch failed (getaddrinfo EAI_AGAIN api.live.bilibili.com)");
+
+  const agg = new AggregateError(
+    [
+      Object.assign(new Error("connect ENETUNREACH 1.2.3.4:443"), {
+        code: "ENETUNREACH",
+        syscall: "connect",
+      }),
+      Object.assign(new Error("connect ETIMEDOUT 5.6.7.8:443"), {
+        code: "ETIMEDOUT",
+        syscall: "connect",
+      }),
+    ],
+    ""
+  );
+  const d3 = formatErrorDetails(Object.assign(new TypeError("fetch failed"), { cause: agg }));
+  assert.equal(d3.error_code, "ENETUNREACH,ETIMEDOUT");
+  assert.equal(d3.error_syscall, "connect");
+  assert.match(d3.error, /ENETUNREACH,ETIMEDOUT/);
+
+  const c1 = new Error("outer");
+  const c2 = new Error("inner");
+  c1.cause = c2;
+  c2.cause = c1;
+  const d4 = formatErrorDetails(c1);
+  assert.equal(d4.error, "outer (inner)");
+
+  const secretErr = Object.assign(new Error("request failed"), {
+    cause: new Error("rejected SESSDATA=secret_cookie_999"),
+  });
+  const d5 = formatErrorDetails(secretErr, ["secret_cookie_999"]);
+  assert.equal(d5.error.includes("secret_cookie_999"), false);
+  assert.equal(d5.error_cause.includes("secret_cookie_999"), false);
+  assert.match(d5.error_cause, /\[REDACTED\]/);
+});
+
+test("reconnect backoff uses 20s cap in LIVE state, staggers dual-WS wakeups, and preserves risk_control cooldown", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_796_648_701_000 });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-backoff-test-"));
+  const warns = [];
+  const mock = createControllableBilibiliFetch();
+  const daemon = new LiveCollectorDaemon({
+    config: makeTempConfig(tmpDir, { WS_DUAL_ACTIVE: "true" }),
+    fetchImpl: mock.fetchImpl,
+    createWebSocket: (addr) => new MockWebSocket(addr, []),
+    logger: {
+      info() {},
+      error() {},
+      warn(msg, extra) {
+        warns.push({ msg, extra });
+      },
+    },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await daemon.credManager.init();
+  daemon.recorder.setAuthMode("cookie");
+
+  // IDLE state caps at 60s
+  assert.equal(daemon.recorder.state, "IDLE");
+  daemon.backoffAttempt = 5;
+  daemon._scheduleReconnect("connect_error");
+  const idleWarn = warns.at(-1).extra;
+  assert.equal(idleWarn.backoff_cap_ms, 60_000);
+  assert.ok(idleWarn.delay_ms >= 60_000 && idleWarn.delay_ms < 61_000);
+  daemon._clearReconnectTimer();
+
+  // Transition into LIVE state -> caps at 20s and staggers primary vs secondary
+  await daemon.verifyAndPollRoom();
+  assert.equal(daemon.recorder.state, "LIVE");
+
+  daemon.backoffAttempt = 4;
+  daemon.secondaryBackoffAttempt = 4;
+  daemon._scheduleSecondaryReconnect("ws_heartbeat_timeout");
+  const secWarn = warns.at(-1).extra;
+  assert.equal(secWarn.backoff_cap_ms, 20_000);
+  assert.ok(secWarn.delay_ms >= 20_000 && secWarn.delay_ms <= 21_000);
+
+  t.mock.timers.tick(7);
+  daemon._scheduleReconnect("ws_heartbeat_timeout");
+  const priWarn = warns.at(-1).extra;
+  assert.equal(priWarn.backoff_cap_ms, 20_000);
+  assert.equal(priWarn.staggered, true);
+  const diffMs = Math.abs(
+    daemon._primaryReconnectMeta.dueAtMs - daemon._secondaryReconnectMeta.dueAtMs
+  );
+  assert.ok(diffMs >= 10_000, `Expected >=10000ms half-cycle phase separation, got ${diffMs}`);
+
+  // Risk-control cooldown must NEVER be shortened or staggered
+  daemon._scheduleReconnect("risk_control_-352", 240_000);
+  const rcWarn = warns.at(-1).extra;
+  assert.equal(rcWarn.backoff_cap_ms, 240_000);
+  assert.equal(rcWarn.staggered, false);
+  assert.ok(rcWarn.delay_ms >= 240_000 && rcWarn.delay_ms < 241_000);
+  assert.equal(daemon._primaryReconnectMeta.isRiskControl, true);
+});
+
+test("verifyAndPollRoom wakes sleeping WS timers only after poll failure recovery and never wakes risk_control", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_796_648_701_000 });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-wake-test-"));
+  const sockets = [];
+  const infos = [];
+  let roomShouldFail = false;
+  let danmuShouldFail = false;
+  const mock = createControllableBilibiliFetch({
+    shouldRoomFail: () => roomShouldFail,
+    shouldDanmuFail: () => danmuShouldFail,
+  });
+  const daemon = new LiveCollectorDaemon({
+    config: makeTempConfig(tmpDir, { WS_DUAL_ACTIVE: "true" }),
+    fetchImpl: mock.fetchImpl,
+    createWebSocket: (addr) => new MockWebSocket(addr, sockets),
+    logger: {
+      info(msg, extra) {
+        infos.push({ msg, extra });
+      },
+      warn() {},
+      error() {},
+    },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await daemon.credManager.init();
+  daemon.recorder.setAuthMode("cookie");
+  await daemon.verifyAndPollRoom();
+  assert.equal(daemon.recorder.state, "LIVE");
+
+  // Negative guard: Room/get_info healthy (_consecutiveRoomPollErrors === 0) while getDanmuInfo fails
+  danmuShouldFail = true;
+  daemon.backoffAttempt = 4;
+  daemon._scheduleReconnect("connect_error");
+  await daemon.verifyAndPollRoom({ wakePrimaryOnRecovery: true, wakeSecondaryOnRecovery: true });
+  assert.equal(daemon._consecutiveRoomPollErrors, 0);
+  assert.equal(daemon._primaryReconnectMeta?.reason, "connect_error");
+  daemon._clearReconnectTimer();
+
+  // Negative guard: risk_control cooldown is never woken even after Room/get_info recovers
+  roomShouldFail = true;
+  await assert.rejects(
+    daemon.verifyAndPollRoom({ wakePrimaryOnRecovery: true, wakeSecondaryOnRecovery: true }),
+    /fetch failed/
+  );
+  assert.equal(daemon._consecutiveRoomPollErrors, 1);
+  daemon._scheduleReconnect("risk_control_-352", 240_000);
+  roomShouldFail = false;
+  await daemon.verifyAndPollRoom({ wakePrimaryOnRecovery: true, wakeSecondaryOnRecovery: true });
+  assert.equal(daemon._primaryReconnectMeta?.isRiskControl, true);
+  assert.equal(daemon._primaryReconnectMeta?.reason, "risk_control_-352");
+  daemon._clearReconnectTimer();
+
+  // Positive wake-up: poll failed -> both WS sleeping in 20s LIVE backoff -> poll succeeds -> wake!
+  roomShouldFail = true;
+  await assert.rejects(
+    daemon.verifyAndPollRoom({ wakePrimaryOnRecovery: true, wakeSecondaryOnRecovery: true }),
+    /fetch failed/
+  );
+  await assert.rejects(
+    daemon.verifyAndPollRoom({ wakePrimaryOnRecovery: true, wakeSecondaryOnRecovery: true }),
+    /fetch failed/
+  );
+  assert.equal(daemon._consecutiveRoomPollErrors, 2);
+
+  daemon.backoffAttempt = 4;
+  daemon.secondaryBackoffAttempt = 4;
+  daemon._scheduleReconnect("ws_heartbeat_timeout");
+  daemon._scheduleSecondaryReconnect("ws_heartbeat_timeout");
+  const wakeBaseNow = Date.now();
+  roomShouldFail = false;
+  danmuShouldFail = false;
+
+  await daemon.verifyAndPollRoom({ wakePrimaryOnRecovery: true, wakeSecondaryOnRecovery: true });
+  assert.equal(daemon._consecutiveRoomPollErrors, 0);
+  assert.equal(daemon.backoffAttempt, 0);
+  assert.equal(daemon.secondaryBackoffAttempt, 0);
+  assert.equal(daemon._primaryReconnectMeta?.reason, "poll_recovery_wake");
+  assert.equal(daemon._primaryReconnectMeta?.dueAtMs, wakeBaseNow);
+  assert.equal(daemon._secondaryReconnectMeta?.reason, "poll_recovery_wake");
+  assert.equal(daemon._secondaryReconnectMeta?.dueAtMs, wakeBaseNow + 1500);
+  const wakeLog = infos.find((e) => e.msg.includes("waking sleeping WS reconnect timers"));
+  assert.ok(wakeLog);
+  assert.equal(wakeLog.extra.recovered_after_errors, 2);
+  assert.equal(wakeLog.extra.waking_primary, true);
+  assert.equal(wakeLog.extra.waking_secondary, true);
+
+  // Advance mock timers by 0ms -> primary reconnect fires; then 1500ms -> secondary reconnect fires
+  t.mock.timers.tick(0);
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(sockets.length, 1);
+
+  t.mock.timers.tick(1500);
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(sockets.length, 2);
+});
+
+test("WS_DUAL_ACTIVE logs non-null disconnected_ms on whichever slot reconnects first after total outage", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-disc-ms-"));
+  const sockets = [];
+  const infos = [];
+  let fakeNow = 1_796_648_701_000;
+  const mock = createControllableBilibiliFetch();
+
+  const daemon = new LiveCollectorDaemon({
+    config: makeTempConfig(tmpDir, { WS_DUAL_ACTIVE: "true" }),
+    fetchImpl: mock.fetchImpl,
+    createWebSocket: (addr) => new MockWebSocket(addr, sockets),
+    nowFn: () => fakeNow,
+    logger: {
+      info(msg, extra) {
+        infos.push({ msg, extra });
+      },
+      warn() {},
+      error() {},
+    },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await daemon.credManager.init();
+  daemon.recorder.setAuthMode("cookie");
+
+  await daemon.connectOnce();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sockets.length, 2);
+
+  sockets[0].simulateOpen();
+  sockets[0].simulateBinaryFrame(8, 0, Buffer.from(JSON.stringify({ code: 0 })));
+  sockets[1].simulateOpen();
+  sockets[1].simulateBinaryFrame(8, 0, Buffer.from(JSON.stringify({ code: 0 })));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(daemon.primaryConnected, true);
+  assert.equal(daemon.secondaryConnected, true);
+
+  // Drop both sockets -> full outage begins at fakeNow
+  fakeNow += 5_000;
+  sockets[0].dispatchEvent(new Event("error"));
+  sockets[1].dispatchEvent(new Event("error"));
+  await new Promise(setImmediate);
+  assert.equal(daemon.wsConnected, false);
+  assert.equal(daemon.wsDisconnectedSinceMs, fakeNow);
+
+  // Secondary recovers FIRST after 12,345ms
+  fakeNow += 12_345;
+  await daemon._connectSecondary();
+  assert.equal(sockets.length, 3);
+  sockets[2].simulateOpen();
+  sockets[2].simulateBinaryFrame(8, 0, Buffer.from(JSON.stringify({ code: 0 })));
+  await new Promise((r) => setTimeout(r, 20));
+
+  const secWelcome = infos
+    .filter((e) => e.msg === "Secondary WebSocket room welcome accepted.")
+    .at(-1);
+  assert.equal(secWelcome.extra.disconnected_ms, 12_345);
+  assert.equal(daemon.wsDisconnectedSinceMs, null);
+
+  // Primary recovers 2s later -> disconnected_ms is null because secondary already restored wsConnected
+  fakeNow += 2_000;
+  await daemon.connectOnce();
+  assert.equal(sockets.length, 4);
+  sockets[3].simulateOpen();
+  sockets[3].simulateBinaryFrame(8, 0, Buffer.from(JSON.stringify({ code: 0 })));
+  await new Promise((r) => setTimeout(r, 20));
+
+  const priWelcome = infos
+    .filter((e) => e.msg === "WebSocket room welcome accepted.")
+    .at(-1);
+  assert.equal(priWelcome.extra.disconnected_ms, null);
+  assert.equal(daemon.recorder.active.meta.gaps.length, 1);
+  assert.equal(daemon.recorder.active.meta.gaps[0].duration_sec, 12.3);
 });
