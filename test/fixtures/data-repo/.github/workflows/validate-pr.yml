@@ -1,0 +1,58 @@
+name: Validate Capture PR
+
+on:
+  pull_request_target:
+    branches:
+      - main
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout trusted base scripts (pinned to base.sha)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: _trusted_base
+          persist-credentials: false
+
+      - name: Checkout base history & PR head snapshot
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: _pr_head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch PR head commit (read-only)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git -C _pr_head fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          ACTUAL_SHA=$(git -C _pr_head rev-parse FETCH_HEAD)
+          if [ "$ACTUAL_SHA" != "$PR_HEAD_SHA" ]; then
+            echo "Fetched PR head SHA mismatch: $ACTUAL_SHA != $PR_HEAD_SHA" >&2
+            exit 1
+          fi
+          git -C _pr_head checkout --detach FETCH_HEAD
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate capture bundle integrity & secret scan (trusted baseline)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node _trusted_base/scripts/validate-pr.mjs \
+            --root _pr_head \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --summary-out "$GITHUB_STEP_SUMMARY"

@@ -3,6 +3,7 @@ import test from "node:test";
 import { formatErrorDetails, loadCollectorConfig } from "../src/config.mjs";
 import { saveCredentialsAtomic } from "../src/credentials.mjs";
 import { LiveCollectorDaemon, ManagedKeepLiveWS } from "../src/main.mjs";
+import { SessionRecorder } from "../src/session.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -606,4 +607,456 @@ test("WS_DUAL_ACTIVE logs non-null disconnected_ms on whichever slot reconnects 
   assert.equal(priWelcome.extra.disconnected_ms, null);
   assert.equal(daemon.recorder.active.meta.gaps.length, 1);
   assert.equal(daemon.recorder.active.meta.gaps[0].duration_sec, 12.3);
+});
+
+test("ALLOW_ANONYMOUS_FALLBACK=false blocks anonymous WS reconnects across primary, secondary, and hotSwapConnection (P1-4)", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-no-anon-"));
+  const sockets = [];
+  const danmuCookies = [];
+  let navInvalid = false;
+  let infoInvalid = false;
+  let roomShouldFail = false;
+
+  const autoWelcomeCreateWs = (addr) => {
+    const ws = new MockWebSocket(addr, sockets);
+    const origSend = ws.send.bind(ws);
+    ws.send = (data) => {
+      origSend(data);
+      const buf = Buffer.from(data);
+      if (buf.readInt32BE(8) === 7) {
+        queueMicrotask(() => ws.simulateBinaryFrame(8, 0, Buffer.from(JSON.stringify({ code: 0 }))));
+      }
+    };
+    queueMicrotask(() => ws.simulateOpen());
+    return ws;
+  };
+
+  const fetchImpl = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes("/x/web-interface/nav")) {
+      return new Response(
+        JSON.stringify({
+          code: navInvalid ? -101 : 0,
+          data: {
+            isLogin: !navInvalid,
+            mid: navInvalid ? 0 : 88887777,
+            uname: "alt_user",
+            wbi_img: {
+              img_url: "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+              sub_url: "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("/x/passport-login/web/cookie/info")) {
+      return new Response(
+        JSON.stringify(infoInvalid ? { code: -101, message: "expired" } : { code: 0, data: { refresh: false } }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("/room/v1/Room/get_info")) {
+      if (roomShouldFail) throw new TypeError("fetch failed");
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            room_id: 1907445415,
+            uid: 3707022289668908,
+            live_status: 1,
+            live_time: "2026-12-07 21:05:01",
+            title: "Strict Auth Stream",
+            area_name: "虚拟日常",
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("/getDanmuInfo")) {
+      danmuCookies.push(init?.headers?.Cookie || init?.headers?.cookie || "");
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            token: "cookie_token",
+            host_list: [
+              { host: "hw-sg-live-comet-01.chat.bilibili.com", wss_port: 443 },
+              { host: "broadcastlv.chat.bilibili.com", wss_port: 443 },
+            ],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("{}", { status: 404 });
+  };
+
+  const cfg = makeTempConfig(tmpDir, {
+    ALLOW_ANONYMOUS_FALLBACK: "false",
+    WS_DUAL_ACTIVE: "true",
+    POLL_INTERVAL_SEC: "120",
+    CRED_WATCH_INTERVAL_SEC: "0",
+    WS_DIAGNOSTIC_LOG_SEC: "0",
+  });
+  const daemon = new LiveCollectorDaemon({
+    config: cfg,
+    fetchImpl,
+    createWebSocket: autoWelcomeCreateWs,
+    handoffOverlapMs: 5,
+    authRequiredRetryDelayMs: 60_000,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await daemon.start();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sockets.length, 2);
+  assert.equal(daemon.primaryConnected, true);
+  assert.equal(daemon.secondaryConnected, true);
+
+  // Invalidate cookies via daily check -> must NOT degrade to anonymous
+  navInvalid = true;
+  infoInvalid = true;
+  await daemon.checkAndRefreshCookiesNow();
+  assert.equal(daemon.credManager.authStatus, "invalid");
+  assert.equal(daemon.credManager.getEffectiveCreds(), null);
+
+  const danmuCountBefore = danmuCookies.length;
+  const swapBlocked = await daemon.hotSwapConnection({ reason: "test_blocked" });
+  assert.equal(swapBlocked.ok, false);
+  assert.match(swapBlocked.error, /ALLOW_ANONYMOUS_FALLBACK=false/);
+  assert.equal(sockets.length, 2);
+  assert.equal(danmuCookies.length, danmuCountBefore);
+
+  // Drop both connections -> primary & secondary reconnects refuse anonymous mode
+  sockets[0].dispatchEvent(new Event("error"));
+  sockets[1].dispatchEvent(new Event("error"));
+  await new Promise(setImmediate);
+  assert.equal(daemon.recorder.activeGapReason, "ws_error");
+  // Clear prior ws_error gap start so auth_required gap recording is verified directly too
+  daemon.recorder.activeGapStartMs = null;
+  daemon.recorder.activeGapReason = null;
+  assert.equal(await daemon.connectOnce(), null);
+  assert.equal(await daemon._connectSecondary(), null);
+  assert.equal(sockets.length, 2, "Must open zero uid=0 sockets");
+  assert.equal(danmuCookies.length, danmuCountBefore);
+  assert.equal(daemon.recorder.activeGapReason, "auth_required");
+  assert.equal(daemon._primaryReconnectMeta?.reason, "auth_required");
+  assert.equal(daemon._primaryReconnectMeta?.isAuthBlocked, true);
+  assert.equal(daemon._secondaryReconnectMeta?.isAuthBlocked, true);
+
+  // Room poll recovery must NOT wake auth-blocked reconnect timers
+  roomShouldFail = true;
+  await assert.rejects(
+    daemon.verifyAndPollRoom({ wakePrimaryOnRecovery: true, wakeSecondaryOnRecovery: true }),
+    /fetch failed/
+  );
+  roomShouldFail = false;
+  await daemon.verifyAndPollRoom({ wakePrimaryOnRecovery: true, wakeSecondaryOnRecovery: true });
+  assert.equal(daemon._primaryReconnectMeta?.reason, "auth_required");
+
+  // Reloading fresh valid credentials from disk immediately recovers primary WS with real uid
+  navInvalid = false;
+  infoInvalid = false;
+  saveCredentialsAtomic(cfg.credentialsFile, {
+    SESSDATA: "fresh_sess_recovered_999",
+    bili_jct: "fresh_jct_recovered_999",
+    DedeUserID: "88887777",
+    buvid3: "fresh_buvid_recovered",
+  });
+  const reloadRes = await daemon.reloadCredentialsFromDisk("test_recover", { force: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(reloadRes.ok, true);
+  assert.equal(sockets.length >= 3, true);
+  const joinPkt = JSON.parse(sockets[2].sentPackets[0].subarray(16).toString("utf8"));
+  assert.equal(joinPkt.uid, 88887777);
+});
+
+test("hotSwapConnection closes open recorder disconnect gap when recovering from total outage (P2-1)", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-hotswap-gap-"));
+  const sockets = [];
+  let fakeNow = 1_796_648_701_000;
+  const mock = createControllableBilibiliFetch();
+
+  const daemon = new LiveCollectorDaemon({
+    config: makeTempConfig(tmpDir, { POLL_INTERVAL_SEC: "120" }),
+    fetchImpl: mock.fetchImpl,
+    createWebSocket: (addr) => {
+      const ws = new MockWebSocket(addr, sockets);
+      const origSend = ws.send.bind(ws);
+      ws.send = (data) => {
+        origSend(data);
+        const buf = Buffer.from(data);
+        if (buf.readInt32BE(8) === 7) {
+          queueMicrotask(() => ws.simulateBinaryFrame(8, 0, Buffer.from(JSON.stringify({ code: 0 }))));
+        }
+      };
+      queueMicrotask(() => ws.simulateOpen());
+      return ws;
+    },
+    nowFn: () => fakeNow,
+    handoffOverlapMs: 5,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await daemon.start();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(daemon.wsConnected, true);
+  assert.equal(daemon.recorder.transportConnected, true);
+
+  // Drop WS completely
+  fakeNow += 5_000;
+  sockets[0].dispatchEvent(new Event("error"));
+  await new Promise(setImmediate);
+  assert.equal(daemon.wsConnected, false);
+  assert.equal(daemon.recorder.transportConnected, false);
+  assert.equal(daemon.recorder.activeGapStartMs, fakeNow);
+
+  // Recover via manual hotSwapConnection
+  fakeNow += 8_000;
+  const swapRes = await daemon.hotSwapConnection({ reason: "admin_reconnect" });
+  assert.equal(swapRes.ok, true);
+  assert.equal(daemon.wsConnected, true);
+  assert.equal(daemon.wsDisconnectedSinceMs, null);
+  assert.equal(daemon.recorder.transportConnected, true);
+  assert.equal(daemon.recorder.activeGapStartMs, null);
+  assert.equal(daemon.recorder.active.meta.gaps.length, 1);
+  assert.equal(daemon.recorder.active.meta.gaps[0].duration_sec, 8);
+  assert.equal(daemon.recorder.active.meta.connection_intervals.at(-1).disconnected_at_ms, null);
+});
+
+test("startup defers stale unsealed session recovery until first successful room poll (P2-2)", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-defer-recov-"));
+  const cfg = makeTempConfig(tmpDir, {
+    AUTO_CONNECT: "true",
+    GITHUB_PR_ENABLED: "true",
+    GITHUB_UPSTREAM_REPO: "u/r",
+    GITHUB_FORK_REPO: "u/r",
+    GITHUB_TOKEN: "ghp_mock_token_12345",
+    POLL_INTERVAL_SEC: "120",
+  });
+
+  // Seed an unsealed crashed session on disk
+  const s1StartMs = Date.parse("2026-12-03T20:00:00+08:00");
+  const preRec = new SessionRecorder({
+    dataDir: cfg.dataDir,
+    roomId: cfg.roomId,
+    streamerUid: cfg.streamerUid,
+    recorderId: cfg.recorderId,
+    nowFn: () => s1StartMs,
+  });
+  await preRec.handleRoomInfo(
+    { live_status: 1, live_time_sec: Math.floor(s1StartMs / 1000), title: "CrashedPrev" },
+    s1StartMs
+  );
+  await preRec.shutdown({ sealOnExit: false });
+
+  let roomPollAttempt = 0;
+  let prCreates = 0;
+  const sockets = [];
+  const fetchImpl = async (url, init = {}) => {
+    const s = String(url);
+    const method = init.method || "GET";
+    if (s.includes("/x/web-interface/nav")) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            isLogin: true,
+            mid: 88887777,
+            uname: "alt_user",
+            wbi_img: { img_url: "", sub_url: "" },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("/x/passport-login/web/cookie/info")) {
+      return new Response(JSON.stringify({ code: 0, data: { refresh: false } }), { status: 200 });
+    }
+    if (s.includes("/room/v1/Room/get_info")) {
+      roomPollAttempt += 1;
+      if (roomPollAttempt <= 2) {
+        throw new Error("initial room query timeout");
+      }
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            room_id: 1907445415,
+            uid: 3707022289668908,
+            live_status: 0,
+            live_time: "0000-00-00 00:00:00",
+            title: "Offline",
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.startsWith("https://api.github.com/")) {
+      if (s.includes("/git/ref/heads/main")) {
+        return new Response(JSON.stringify({ object: { sha: "base_sha" } }), { status: 200 });
+      }
+      if (s.includes("/git/commits/base_sha")) {
+        return new Response(JSON.stringify({ sha: "base_sha", tree: { sha: "base_tree" } }), { status: 200 });
+      }
+      if (s.includes("/git/ref/heads/capture")) {
+        return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+      }
+      if (s.endsWith("/git/blobs") && method === "POST") {
+        return new Response(JSON.stringify({ sha: `b_${Math.random().toString(16).slice(2, 8)}` }), { status: 201 });
+      }
+      if (s.endsWith("/git/trees") && method === "POST") {
+        return new Response(JSON.stringify({ sha: "new_tree" }), { status: 201 });
+      }
+      if (s.endsWith("/git/commits") && method === "POST") {
+        return new Response(JSON.stringify({ sha: "new_commit" }), { status: 201 });
+      }
+      if (s.endsWith("/git/refs") && method === "POST") {
+        return new Response(JSON.stringify({ ref: "refs/heads/capture/x" }), { status: 201 });
+      }
+      if (s.includes("/pulls?") && method === "GET") {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (s.endsWith("/pulls") && method === "POST") {
+        prCreates += 1;
+        return new Response(JSON.stringify({ number: 77, html_url: "https://github.com/u/r/pull/77" }), { status: 201 });
+      }
+    }
+    return new Response("{}", { status: 404 });
+  };
+
+  const daemon = new LiveCollectorDaemon({
+    config: cfg,
+    fetchImpl,
+    createWebSocket: (addr) => new MockWebSocket(addr, sockets),
+    nowFn: () => s1StartMs + 3600_000,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // Initial room probe & connectOnce poll fail -> startup continues and recovery stays pending
+  await daemon.start();
+  assert.equal(daemon._startupRecoveryPending, true);
+  assert.equal(prCreates, 0);
+
+  // Subsequent Room/get_info succeeds -> stale unsealed session is sealed and submitted to PR queue
+  await daemon.verifyAndPollRoom();
+  assert.equal(daemon._startupRecoveryPending, false);
+  assert.equal(prCreates, 1);
+  assert.equal(daemon.recorder.findSealedUnsubmittedSessions().length, 0);
+});
+
+test("WS_DUAL_ACTIVE schedules backoff recheck when host_list temporarily lacks an alternate node (P2-3)", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hisame-sec-recheck-"));
+  const sockets = [];
+  let danmuCalls = 0;
+
+  const fetchImpl = async (url) => {
+    const s = String(url);
+    if (s.includes("/x/web-interface/nav")) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            isLogin: true,
+            mid: 88887777,
+            uname: "alt_user",
+            wbi_img: {
+              img_url: "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+              sub_url: "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("/room/v1/Room/get_info")) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            room_id: 1907445415,
+            uid: 3707022289668908,
+            live_status: 1,
+            live_time: "2026-12-07 21:05:01",
+            title: "Dual Retry Test",
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("/getDanmuInfo")) {
+      danmuCalls += 1;
+      const hostList =
+        danmuCalls === 1
+          ? [{ host: "hw-sg-live-comet-01.chat.bilibili.com", wss_port: 443 }]
+          : [
+              { host: "hw-sg-live-comet-01.chat.bilibili.com", wss_port: 443 },
+              { host: "broadcastlv.chat.bilibili.com", wss_port: 443 },
+            ];
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: { token: `key_${danmuCalls}`, host_list: hostList },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("{}", { status: 404 });
+  };
+
+  const daemon = new LiveCollectorDaemon({
+    config: makeTempConfig(tmpDir, { WS_DUAL_ACTIVE: "true" }),
+    fetchImpl,
+    createWebSocket: (addr) => {
+      const ws = new MockWebSocket(addr, sockets);
+      const origSend = ws.send.bind(ws);
+      ws.send = (data) => {
+        origSend(data);
+        const buf = Buffer.from(data);
+        if (buf.readInt32BE(8) === 7) {
+          queueMicrotask(() => ws.simulateBinaryFrame(8, 0, Buffer.from(JSON.stringify({ code: 0 }))));
+        }
+      };
+      queueMicrotask(() => ws.simulateOpen());
+      return ws;
+    },
+    noAlternateHostBaseDelayMs: 25,
+    noAlternateHostMaxDelayMs: 100,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await daemon.credManager.init();
+  await daemon.connectOnce();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sockets.length, 1);
+  assert.equal(daemon.primaryConnected, true);
+  assert.equal(daemon.secondaryConnected, false);
+  assert.ok(daemon.secondaryReconnectTimer !== null);
+  assert.equal(daemon._secondaryReconnectMeta?.reason, "no_alternate_host");
+
+  // Wait for backoff recheck to discover the newly available alternate host without touching primary
+  for (let i = 0; i < 40 && !daemon.secondaryConnected; i += 1) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(daemon.primaryConnected, true);
+  assert.equal(daemon.secondaryConnected, true);
+  assert.equal(sockets.length, 2);
+  assert.notEqual(daemon.secondaryAddress, daemon.primaryAddress);
 });

@@ -316,6 +316,8 @@ test("connectOnce and hotSwapConnection fast-fail over across host_list reusing 
   });
   t.after(() => daemon.stop());
 
+  await daemon.credManager.init();
+
   // 1) connectOnce picks comet-01 first -> fails pre-welcome -> fast failover to comet-02 with SAME token (1 getDanmuInfo call!)
   await daemon.connectOnce();
   assert.equal(mockFetch.getDanmuCount(), 1);
@@ -533,6 +535,13 @@ test("scripts/watch-ws-tcp.sh uses Unix LF line endings, passes bash -n, and par
   const scriptPath = path.join(COLLECTOR_DIR, "scripts", "watch-ws-tcp.sh");
   const raw = fs.readFileSync(scriptPath, "utf8");
   assert.equal(raw.includes("\r"), false, "watch-ws-tcp.sh must use LF only (no CRLF)");
+  assert.match(raw, /\/proc\/\$pid\/comm/);
+  assert.match(raw, /\/proc\/\$pid\/ns\/net/);
+  assert.match(raw, /NSpid:/);
+  assert.doesNotMatch(raw, /\[\[ -d "\/proc\/\$TARGET_PID" \]\]/);
+  const pullPs1 = fs.readFileSync(path.join(COLLECTOR_DIR, "pull.ps1"), "utf8");
+  assert.doesNotMatch(pullPs1, /\$\{RemoteDataDir\.TrimEnd\(/);
+  assert.match(pullPs1, /\$cleanRemoteDataDir\s*=/);
   // Verify every match(...) call in awk blocks has <= 2 arguments (mawk & gawk compatible)
   const matchCalls = raw.match(/\bmatch\s*\([^;\n]+/g) || [];
   assert.ok(matchCalls.length >= 5);

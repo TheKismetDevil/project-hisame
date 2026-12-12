@@ -26,8 +26,13 @@ export function parseRawCookieHeader(cookieHeader) {
 export function parseNetscapeCookiesTxt(content) {
   const out = {};
   for (const rawLine of String(content || "").split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
+    let line = rawLine.trim();
+    if (!line) continue;
+    if (/^#HttpOnly_/i.test(line)) {
+      line = line.replace(/^#HttpOnly_/i, "");
+    } else if (line.startsWith("#")) {
+      continue;
+    }
     const cols = line.split("\t");
     if (cols.length < 7) continue;
     const [domain, , , , , name, value] = cols;

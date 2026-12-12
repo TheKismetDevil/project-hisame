@@ -18,7 +18,8 @@ $TargetDir = if ([System.IO.Path]::IsPathRooted($LocalRepoDir)) {
 if ($SshHost -and $RemoteDataDir) {
     Write-Host "[pull] Direct SSH pull from ${SshHost}:${RemoteDataDir} -> $TargetDir"
     New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
-    $wslSrc = "${SshHost}:${RemoteDataDir.TrimEnd('/')}/sessions/"
+    $cleanRemoteDataDir = $RemoteDataDir.TrimEnd('/')
+    $wslSrc = "${SshHost}:${cleanRemoteDataDir}/sessions/"
     $wslDst = (wsl wslpath -a ($TargetDir -replace '\\', '/')).Trim() + "/"
     $rsyncArgs = @(
         "rsync", "-avh", "--partial",

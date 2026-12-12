@@ -346,6 +346,7 @@ test("one retry per failed socket preserves the SDK cause and the start of the o
     await daemon.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+  await daemon.credManager.init();
   await daemon.connectOnce();
   sockets[0].simulateOpen();
   sockets[0].simulateWelcome();

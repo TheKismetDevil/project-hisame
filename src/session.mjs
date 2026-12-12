@@ -7,6 +7,28 @@ import { SDK_VERSION, WS_VERSION, parseRawCommand } from "./events.mjs";
 
 const CHAT_KINDS = new Set(["dm", "sticker"]);
 const PAID_KINDS = new Set(["sc", "guard", "gift"]);
+const EVENT_PRODUCING_CMDS = new Set([
+  "DANMU_MSG",
+  "DANMU_MSG_MIRROR",
+  "SUPER_CHAT_MESSAGE",
+  "SUPER_CHAT_MESSAGE_JPN",
+  "SEND_GIFT",
+  "SEND_GIFT_V2",
+  "USER_TOAST_MSG",
+  "USER_TOAST_MSG_V2",
+]);
+
+function normalizeOfficialLiveTimeSec(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+}
+
+export function isSameOfficialLiveStream(existingLiveTimeSec, incomingLiveTimeSec) {
+  const a = normalizeOfficialLiveTimeSec(existingLiveTimeSec);
+  const b = normalizeOfficialLiveTimeSec(incomingLiveTimeSec);
+  if (a === null || b === null) return null;
+  return a === b;
+}
 
 export function formatTzDateParts(tsMs, timeZone = "Asia/Shanghai") {
   const dt = new Date(tsMs);
@@ -339,6 +361,129 @@ function readJsonlRows(filePath) {
   return rows;
 }
 
+function reconcileDerivedFromRaw(sessionDir, meta, { reconcileOnline = false } = {}) {
+  const rawPath = path.join(sessionDir, "raw_events.jsonl");
+  const lapPath = path.join(sessionDir, "laplace_events.jsonl");
+  const onlinePath = path.join(sessionDir, "online_series.jsonl");
+
+  const rawRows = readJsonlRows(rawPath);
+  const lapRows = readJsonlRows(lapPath);
+
+  const existingLapKeys = new Set();
+  for (const ev of lapRows) {
+    if (typeof ev.raw_seq === "number" && Number.isFinite(ev.raw_seq)) {
+      existingLapKeys.add(`${ev.raw_seq}#${Number(ev.sub_idx ?? 0)}`);
+    }
+  }
+
+  const missingLap = [];
+  const onlineSeries = [];
+  const onlineAgg = reconcileOnline
+    ? new OnlineMinuteAggregator(meta.start_ms || 0, (bucket) => {
+        onlineSeries.push(bucket);
+      })
+    : null;
+
+  for (const rec of rawRows) {
+    const cmd = String(rec.cmd || rec.payload?.cmd || "UNKNOWN");
+    if (cmd === "_HEARTBEAT") {
+      if (onlineAgg && (rec.offline_margin === undefined || rec.offline_margin === null)) {
+        onlineAgg.recordSample({
+          ts_ms: rec.recv_ts_ms,
+          kind: "heartbeat",
+          heartbeat: Number(rec.payload?.online || 0),
+        });
+      }
+      continue;
+    }
+
+    if (EVENT_PRODUCING_CMDS.has(cmd) && typeof rec.seq === "number" && Number.isFinite(rec.seq)) {
+      if (cmd !== "SEND_GIFT_V2" && existingLapKeys.has(`${rec.seq}#0`)) {
+        continue;
+      }
+      const parsed = parseRawCommand(rec.payload, {
+        roomId: meta.room_id,
+        streamerUid: meta.streamer_uid,
+        rawSeq: rec.seq,
+        recvTsMs: rec.recv_ts_ms,
+        offlineMargin: rec.offline_margin ?? null,
+        offlineEventId: rec.offline_event_id ?? null,
+      });
+      for (const ev of parsed.events) {
+        const key = `${Number(ev.raw_seq)}#${Number(ev.sub_idx ?? 0)}`;
+        if (!existingLapKeys.has(key)) {
+          existingLapKeys.add(key);
+          missingLap.push(ev);
+        }
+      }
+      continue;
+    }
+
+    if (
+      onlineAgg &&
+      (cmd === "ONLINE_RANK_COUNT" || cmd === "WATCHED_CHANGE") &&
+      (rec.offline_margin === undefined || rec.offline_margin === null)
+    ) {
+      const parsed = parseRawCommand(rec.payload, {
+        roomId: meta.room_id,
+        streamerUid: meta.streamer_uid,
+        rawSeq: rec.seq ?? 0,
+        recvTsMs: rec.recv_ts_ms,
+        offlineMargin: null,
+        offlineEventId: rec.offline_event_id ?? null,
+      });
+      for (const sample of parsed.onlineSamples) {
+        onlineAgg.recordSample(sample);
+      }
+    }
+  }
+
+  if (missingLap.length > 0) {
+    const cmpOrder = (a, b) =>
+      (Number(a.raw_seq || 0) - Number(b.raw_seq || 0)) ||
+      (Number(a.sub_idx ?? 0) - Number(b.sub_idx ?? 0));
+    missingLap.sort(cmpOrder);
+
+    let existingOrdered = true;
+    for (let i = 1; i < lapRows.length; i += 1) {
+      if (cmpOrder(lapRows[i - 1], lapRows[i]) > 0) {
+        existingOrdered = false;
+        break;
+      }
+    }
+    const lastExisting = lapRows.length > 0 ? lapRows[lapRows.length - 1] : null;
+    const isStrictlyTrailing =
+      existingOrdered && (!lastExisting || cmpOrder(missingLap[0], lastExisting) > 0);
+
+    if (isStrictlyTrailing) {
+      const appendText = `${missingLap.map((e) => JSON.stringify(e)).join("\n")}\n`;
+      const fd = fs.openSync(lapPath, "a", 0o644);
+      try {
+        fs.writeSync(fd, appendText, null, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } else {
+      const merged = [...lapRows, ...missingLap].sort(cmpOrder);
+      writeTextAtomic(lapPath, `${merged.map((e) => JSON.stringify(e)).join("\n")}\n`);
+    }
+  }
+
+  let onlineRebuilt = false;
+  if (onlineAgg && rawRows.length > 0) {
+    onlineAgg.flushCurrent();
+    const canonicalOnline = onlineSeries.map((e) => JSON.stringify(e)).join("\n") + (onlineSeries.length ? "\n" : "");
+    const existingOnline = fs.existsSync(onlinePath) ? fs.readFileSync(onlinePath, "utf8") : "";
+    if (canonicalOnline !== existingOnline) {
+      writeTextAtomic(onlinePath, canonicalOnline);
+      onlineRebuilt = true;
+    }
+  }
+
+  return { backfilledEvents: missingLap.length, onlineRebuilt };
+}
+
 function recomputeCountsFromSessionFiles(sessionDir, meta) {
   const rawRows = readJsonlRows(path.join(sessionDir, "raw_events.jsonl"));
   const lapRows = readJsonlRows(path.join(sessionDir, "laplace_events.jsonl"));
@@ -440,6 +585,7 @@ export class SessionRecorder {
     this.active = null;
     this.pendingPrepareTimer = null;
     this.pendingEndMs = null;
+    this._pendingPrepareQueue = [];
     this.graceTimer = null;
     this.transportConnected = false;
     this.activeGapStartMs = null;
@@ -704,16 +850,19 @@ export class SessionRecorder {
   }
 
   _findResumableSession(liveTimeSec, startMs) {
+    const incomingLiveSec = normalizeOfficialLiveTimeSec(liveTimeSec);
     for (const item of this._listAllSessions()) {
       const { meta } = item;
       if (meta.sealed) continue;
-      if (liveTimeSec && meta.live_time_sec) {
-        if (Math.abs(meta.live_time_sec - liveTimeSec) <= 180) {
-          return item;
-        }
-        continue; // Strictly keyed on live_time_sec per policy A1!
+      const existingLiveSec = normalizeOfficialLiveTimeSec(meta.live_time_sec);
+      const sameOfficial = isSameOfficialLiveStream(existingLiveSec, incomingLiveSec);
+      if (sameOfficial === true) {
+        return item;
       }
-      if (!liveTimeSec && !meta.live_time_sec && meta.start_ms && Math.abs(meta.start_ms - startMs) <= 180_000) {
+      if (sameOfficial === false) {
+        continue; // Strictly keyed on official live_time_sec per policy A1!
+      }
+      if (incomingLiveSec === null && existingLiveSec === null && meta.start_ms && Math.abs(meta.start_ms - startMs) <= 180_000) {
         return item;
       }
     }
@@ -1069,6 +1218,13 @@ export class SessionRecorder {
           recovered_corrupt_bytes: rawStats.recoveredCorruptBytes,
         });
       }
+      const reconciled = reconcileDerivedFromRaw(sessionDir, meta);
+      if (reconciled.backfilledEvents > 0) {
+        this.logger?.warn("Backfilled missing derived events from raw_events.jsonl on session resume.", {
+          session_dir: sessionDirName,
+          backfilled_events: reconciled.backfilledEvents,
+        });
+      }
       recomputeCountsFromSessionFiles(sessionDir, meta);
       meta.auth_mode = this.authMode;
       if (meta.last_event_ms && nowMs - meta.last_event_ms > 15_000) {
@@ -1179,17 +1335,38 @@ export class SessionRecorder {
     this.state = "LIVE";
     this._anonWarned = false;
 
-    if (title) {
-      this._recordTitle(title, area, effectiveStartMs, "room_info");
-    }
-    if (this.transportConnected) {
-      this.recordConnectionOpen(nowMs);
-    }
-    this._saveMeta();
+    try {
+      if (title) {
+        this._recordTitle(title, area, effectiveStartMs, "room_info");
+      }
+      if (this.transportConnected) {
+        this.recordConnectionOpen(nowMs);
+      }
+      this._saveMeta();
 
-    // Complete/claim any pending or interrupted ledger entries for this session
-    this._collectOpenClaimsForActive(effectiveStartMs);
-    return this.active;
+      // Complete/claim any pending or interrupted ledger entries for this session
+      this._collectOpenClaimsForActive(effectiveStartMs);
+      return this.active;
+    } catch (err) {
+      try {
+        rawWriter.close();
+      } catch {
+        // ignore cleanup error
+      }
+      try {
+        lapWriter.close();
+      } catch {
+        // ignore cleanup error
+      }
+      try {
+        onlineWriter.close();
+      } catch {
+        // ignore cleanup error
+      }
+      this.active = null;
+      this.state = "IDLE";
+      throw err;
+    }
   }
 
   _hydrateExistingActive(item, state = "LIVE") {
@@ -1197,6 +1374,13 @@ export class SessionRecorder {
     recoverJsonlTail(path.join(sessionDir, "raw_events.jsonl"));
     recoverJsonlTail(path.join(sessionDir, "laplace_events.jsonl"));
     recoverJsonlTail(path.join(sessionDir, "online_series.jsonl"));
+    const reconciled = reconcileDerivedFromRaw(sessionDir, meta);
+    if (reconciled.backfilledEvents > 0) {
+      this.logger?.warn("Backfilled missing derived events from raw_events.jsonl during startup hydration.", {
+        session_dir: meta.session_dir,
+        backfilled_events: reconciled.backfilledEvents,
+      });
+    }
     recomputeCountsFromSessionFiles(sessionDir, meta);
 
     const rawWriter = new AppendFileWriter(path.join(sessionDir, "raw_events.jsonl"));
@@ -1286,6 +1470,53 @@ export class SessionRecorder {
       this.pendingPrepareTimer = null;
     }
     this.pendingEndMs = null;
+    this._pendingPrepareQueue = [];
+  }
+
+  _flushPendingPrepareAsLive() {
+    const queue = this._pendingPrepareQueue;
+    this._cancelPendingPrepare();
+    if (!this.active || queue.length === 0) return;
+
+    let ledgerBatch = [];
+    const flushLedgerBatch = () => {
+      if (ledgerBatch.length === 0) return;
+      this._claimLedgerEntriesIntoActive(ledgerBatch.map((entry) => ({ entry, margin: null })));
+      ledgerBatch = [];
+    };
+
+    for (const item of queue) {
+      if (item.kind === "ledger") {
+        ledgerBatch.push(item.entry);
+      } else {
+        flushLedgerBatch();
+        if (item.kind === "heartbeat") {
+          this.recordHeartbeat(item.onlineCount, item.tsMs);
+        } else if (item.kind === "raw") {
+          this._writeLiveRawCommand(item.cmd, item.payload, item.recvTsMs, { ignoreLiveEnd: true });
+        }
+      }
+    }
+    flushLedgerBatch();
+  }
+
+  _settlePendingPrepareAsOffline(stopMs) {
+    const queue = this._pendingPrepareQueue;
+    const act = this.active;
+    this._cancelPendingPrepare();
+    if (!act || queue.length === 0) return;
+
+    const inStreamClaims = [];
+    for (const item of queue) {
+      if (item.kind !== "ledger") continue;
+      const ts = Number(item.entry.ts_ms || item.entry.recv_ts_ms || 0);
+      if (ts <= stopMs) {
+        inStreamClaims.push({ entry: item.entry, margin: null });
+      }
+    }
+    if (inStreamClaims.length > 0) {
+      this._claimLedgerEntriesIntoActive(inStreamClaims);
+    }
   }
 
   _cancelGraceTimer() {
@@ -1335,6 +1566,10 @@ export class SessionRecorder {
 
   recordHeartbeat(onlineCount, tsMs = this.nowFn()) {
     if (!this.active || this.state !== "LIVE") return;
+    if (this.pendingEndMs !== null) {
+      this._pendingPrepareQueue.push({ kind: "heartbeat", onlineCount, tsMs });
+      return;
+    }
     const countVal = Number(onlineCount || 0);
     this.active.seq += 1;
     this.active.rawWriter.appendLine({
@@ -1356,11 +1591,12 @@ export class SessionRecorder {
 
   _enterEndingGrace({ endMs, reason }) {
     if (!this.active) return;
-    this._cancelPendingPrepare();
+    const act = this.active;
+    const stopMs = Math.trunc(Number(endMs || this.pendingEndMs || this.nowFn()));
+    const hadPendingPrepare = this.pendingEndMs !== null;
+    this._settlePendingPrepareAsOffline(stopMs);
     this._cancelGraceTimer();
 
-    const act = this.active;
-    const stopMs = Math.trunc(Number(endMs || this.nowFn()));
     const expiresAtMs = stopMs + this.endGraceMs;
 
     this.state = "ENDING_GRACE";
@@ -1370,7 +1606,8 @@ export class SessionRecorder {
     act.onlineWriter.sync();
 
     if (!act.meta.end_time_quality) {
-      act.meta.end_time_quality = reason.startsWith("preparing") ? "exact_preparing" : "room_poll";
+      act.meta.end_time_quality =
+        reason.startsWith("preparing") || hadPendingPrepare ? "exact_preparing" : "room_poll";
     }
     act.meta.grace = {
       state: "ENDING_GRACE",
@@ -1467,11 +1704,12 @@ export class SessionRecorder {
     }
 
     if (status === 1) {
-      this._cancelPendingPrepare();
+      const savedPendingEndMs = this.pendingEndMs;
       const liveTimeSec = roomInfo.live_time_sec ? Number(roomInfo.live_time_sec) : null;
       const newStartMs = liveTimeSec ? liveTimeSec * 1000 : tsMs;
 
       if (this.state === "IDLE") {
+        this._cancelPendingPrepare();
         this._openOrResumeSession({
           startMs: newStartMs,
           liveTimeSec,
@@ -1481,12 +1719,11 @@ export class SessionRecorder {
         return;
       }
 
-      const curLiveTime = this.active?.meta?.live_time_sec ? Number(this.active.meta.live_time_sec) : null;
-      const isDifferentStream = Boolean(
-        liveTimeSec && curLiveTime && Math.abs(liveTimeSec - curLiveTime) > 180
-      );
+      const sameOfficial = isSameOfficialLiveStream(this.active?.meta?.live_time_sec, liveTimeSec);
+      const isDifferentStream = sameOfficial === false;
 
       if (this.state === "ENDING_GRACE") {
+        this._cancelPendingPrepare();
         if (!isDifferentStream) {
           this._resumeFromEndingGrace({
             tsMs,
@@ -1513,7 +1750,10 @@ export class SessionRecorder {
 
       // this.state === "LIVE"
       if (isDifferentStream) {
-        const prevStopMs = Math.min(tsMs, Math.max(this.active.meta.last_event_ms || tsMs, this.active.meta.start_ms));
+        const prevStopMs =
+          savedPendingEndMs !== null
+            ? Math.min(savedPendingEndMs, newStartMs)
+            : Math.min(tsMs, Math.max(this.active.meta.last_event_ms || tsMs, this.active.meta.start_ms));
         await this._sealActiveUnlocked({
           endMs: prevStopMs,
           nextStartMs: newStartMs,
@@ -1526,6 +1766,12 @@ export class SessionRecorder {
           area: roomInfo.area_name,
         });
         return;
+      }
+
+      if (this.pendingEndMs !== null || this._pendingPrepareQueue.length > 0) {
+        this._flushPendingPrepareAsLive();
+      } else {
+        this._cancelPendingPrepare();
       }
 
       if (liveTimeSec && !this.active.meta.live_time_sec) {
@@ -1570,8 +1816,7 @@ export class SessionRecorder {
           // Fall through so LIVE packet is also logged in active session
         } else {
           // ENDING_GRACE received LIVE WS command
-          const curLiveSec = this.active?.meta?.live_time_sec ? Number(this.active.meta.live_time_sec) : null;
-          if (ctrlLiveSec && curLiveSec && Math.abs(ctrlLiveSec - curLiveSec) > 180) {
+          if (isSameOfficialLiveStream(this.active?.meta?.live_time_sec, ctrlLiveSec) === false) {
             if (onRequestRoomCheck) {
               Promise.resolve(onRequestRoomCheck()).catch(() => {});
             } else {
@@ -1610,6 +1855,63 @@ export class SessionRecorder {
       }
     }
 
+    if (this.state === "LIVE" && this.active) {
+      if (parsedProbe.control?.type === "live_start") {
+        const ctrlStartMs = parsedProbe.control.ts_ms || recvTsMs;
+        const ctrlLiveSec = parsedProbe.control.live_time_sec;
+        if (isSameOfficialLiveStream(this.active.meta.live_time_sec, ctrlLiveSec) === false) {
+          if (onRequestRoomCheck) {
+            if (this.pendingEndMs === null) {
+              this.pendingEndMs = Math.min(recvTsMs, ctrlStartMs);
+            }
+            Promise.resolve(onRequestRoomCheck()).catch(() => {});
+          } else {
+            void this._enqueueLifecycle(async () => {
+              if (
+                this.state === "LIVE" &&
+                this.active &&
+                isSameOfficialLiveStream(this.active.meta.live_time_sec, ctrlLiveSec) === false
+              ) {
+                const prevStop = Math.min(this.pendingEndMs || recvTsMs, ctrlStartMs);
+                await this._sealActiveUnlocked({
+                  endMs: prevStop,
+                  nextStartMs: ctrlStartMs,
+                  reason: "new_live_ws_in_live",
+                });
+                this._openOrResumeSession({ startMs: ctrlStartMs, liveTimeSec: ctrlLiveSec });
+              }
+            });
+          }
+          return null;
+        }
+        if (this.pendingEndMs !== null || this._pendingPrepareQueue.length > 0) {
+          this._flushPendingPrepareAsLive();
+        }
+      } else if (this.pendingEndMs !== null) {
+        if (parsedProbe.events.length > 0) {
+          const hasPaid = parsedProbe.events.some((ev) => PAID_KINDS.has(ev.kind));
+          const category = hasPaid ? "paid" : "chat";
+          const evTs = Number(parsedProbe.events[0].ts_ms || recvTsMs);
+          const entry = this._appendOfflineLedgerEntry({
+            cmd,
+            payload,
+            recvTsMs,
+            tsMs: evTs,
+            category,
+            graceCaptureId: this.active.meta.capture_id,
+          });
+          this._pendingPrepareQueue.push({ kind: "ledger", entry });
+        } else {
+          this._pendingPrepareQueue.push({ kind: "raw", cmd, payload, recvTsMs });
+        }
+        return null;
+      }
+    }
+
+    return this._writeLiveRawCommand(cmd, payload, recvTsMs, { onRequestRoomCheck });
+  }
+
+  _writeLiveRawCommand(cmd, payload, recvTsMs, { onRequestRoomCheck = null, ignoreLiveEnd = false } = {}) {
     const act = this.active;
     if (!act) return null;
 
@@ -1684,7 +1986,7 @@ export class SessionRecorder {
         }
       } else if (ctrl.type === "room_change") {
         this._recordTitle(ctrl.title, ctrl.area, recvTsMs, "room_change");
-      } else if (ctrl.type === "live_end") {
+      } else if (!ignoreLiveEnd && ctrl.type === "live_end") {
         if (!this.pendingEndMs) {
           this.pendingEndMs = recvTsMs;
           if (this.preparingGraceMs <= 0) {
@@ -1790,11 +2092,16 @@ export class SessionRecorder {
   }
 
   async _sealActiveUnlocked({ endMs = this.nowFn(), nextStartMs = null, reason = "stream_end" } = {}) {
-    this._cancelPendingPrepare();
-    this._cancelGraceTimer();
-    if (!this.active) return null;
+    if (!this.active) {
+      this._cancelPendingPrepare();
+      this._cancelGraceTimer();
+      return null;
+    }
     const act = this.active;
-    const stopMs = Math.trunc(Number(endMs || act.meta.grace?.stop_ms || this.nowFn()));
+    const hadPendingPrepare = this.pendingEndMs !== null;
+    const stopMs = Math.trunc(Number(endMs || this.pendingEndMs || act.meta.grace?.stop_ms || this.nowFn()));
+    this._settlePendingPrepareAsOffline(stopMs);
+    this._cancelGraceTimer();
 
     const durationSec = Math.max(0, Math.round(((stopMs - act.meta.start_ms) / 1000) * 10) / 10);
 
@@ -1840,6 +2147,15 @@ export class SessionRecorder {
     this.active = null;
     this.state = "IDLE";
 
+    const reconciled = reconcileDerivedFromRaw(act.sessionDir, act.meta, { reconcileOnline: true });
+    if (reconciled.backfilledEvents > 0 || reconciled.onlineRebuilt) {
+      this.logger?.warn("Reconciled derived events from raw_events.jsonl before sealing.", {
+        session_dir: act.meta.session_dir,
+        backfilled_events: reconciled.backfilledEvents,
+        online_rebuilt: reconciled.onlineRebuilt,
+      });
+    }
+
     recomputeCountsFromSessionFiles(act.sessionDir, act.meta);
     const endParts = formatTzDateParts(stopMs, this.timezone);
     act.meta.end_ms = stopMs;
@@ -1849,7 +2165,8 @@ export class SessionRecorder {
     act.meta.grace = null;
     act.meta.seal_reason = reason;
     if (!act.meta.end_time_quality) {
-      act.meta.end_time_quality = reason.startsWith("preparing") ? "exact_preparing" : "room_poll";
+      act.meta.end_time_quality =
+        reason.startsWith("preparing") || hadPendingPrepare ? "exact_preparing" : "room_poll";
     }
 
     // Step 3: Write .gz + seal_manifest FIRST, then mark sealed: true atomically!
@@ -1923,11 +2240,8 @@ export class SessionRecorder {
         const { meta, sessionDir } = item;
         if (meta.sealed) continue;
 
-        const isSameOngoingLive =
-          status === 1 &&
-          curLiveTimeSec &&
-          meta.live_time_sec &&
-          Math.abs(Number(meta.live_time_sec) - curLiveTimeSec) <= 180;
+        const sameOfficial = isSameOfficialLiveStream(meta.live_time_sec, curLiveTimeSec);
+        const isSameOngoingLive = status === 1 && sameOfficial === true;
         if (isSameOngoingLive) {
           continue; // Will be resumed cleanly by _handleRoomInfoUnlocked
         }
@@ -1968,7 +2282,7 @@ export class SessionRecorder {
           act.meta.end_time_quality = "recovered_offline_uncertain";
           act.meta.end_time_upper_bound_ms = status === 1 ? curStartMs : nowMs;
         }
-        if (status === 1 && curLiveTimeSec && (!meta.live_time_sec || Math.abs(curLiveTimeSec - Number(meta.live_time_sec)) > 180)) {
+        if (status === 1 && curLiveTimeSec && sameOfficial !== true) {
           nextStartForSplit = curStartMs;
         }
 
@@ -2037,17 +2351,26 @@ export class SessionRecorder {
 
   async shutdown({ sealOnExit = false } = {}) {
     this._stopped = true;
-    this._cancelPendingPrepare();
+    if (this.pendingPrepareTimer) {
+      clearTimeout(this.pendingPrepareTimer);
+      this.pendingPrepareTimer = null;
+    }
     this._cancelGraceTimer();
     return this._enqueueLifecycle(async () => {
-      if (!this.active) return null;
+      if (!this.active) {
+        this._cancelPendingPrepare();
+        return null;
+      }
       if (sealOnExit) {
         const endAt =
           this.state === "ENDING_GRACE" && this.active.meta.grace?.stop_ms
             ? Number(this.active.meta.grace.stop_ms)
-            : this.nowFn();
+            : this.pendingEndMs !== null
+              ? Number(this.pendingEndMs)
+              : this.nowFn();
         return this._sealActiveUnlocked({ endMs: endAt, reason: "seal_on_exit" });
       }
+      this._cancelPendingPrepare();
       this.recordConnectionGap("process_shutdown", this.nowFn());
       this.active.onlineAgg.flushCurrent();
       this.active.rawWriter.close();

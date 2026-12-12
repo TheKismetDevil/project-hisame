@@ -120,6 +120,68 @@ detect_container_pid() {
   return 1
 }
 
+read_proc_netns() {
+  local pid="${1:-}"
+  [[ -n "$pid" ]] || return 0
+  readlink "/proc/$pid/ns/net" 2>/dev/null || true
+}
+
+is_node_pid() {
+  local pid="${1:-}"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ -r "/proc/$pid/comm" ]] || return 1
+  local comm
+  comm=$(tr -d '[:space:]' < "/proc/$pid/comm" 2>/dev/null || true)
+  [[ "$comm" == "node" || "$comm" == "nodejs" ]]
+}
+
+container_pid_matches_target() {
+  local cpid="${1:-}"
+  local tpid="${2:-}"
+  [[ "$cpid" =~ ^[1-9][0-9]*$ ]] && [[ "$tpid" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ -r "/proc/$cpid/status" ]] || return 1
+  local nspid
+  nspid=$(awk '/^NSpid:/ { print $NF; exit }' "/proc/$cpid/status" 2>/dev/null || true)
+  [[ -n "$nspid" && "$nspid" == "$tpid" ]]
+}
+
+resolve_auto_target() {
+  local cpid="" self_ns="" target_ns="" cont_ns=""
+  cpid="$(detect_container_pid || true)"
+  self_ns="$(read_proc_netns self)"
+  EFFECTIVE_TARGET_PID=""
+
+  if [[ -n "$cpid" ]] && { [[ -z "$TARGET_PID" ]] || container_pid_matches_target "$cpid" "$TARGET_PID" || ! is_node_pid "$TARGET_PID"; }; then
+    cont_ns="$(read_proc_netns "$cpid")"
+    if [[ -n "$self_ns" && -n "$cont_ns" && "$self_ns" == "$cont_ns" ]]; then
+      MODE="host"
+      EFFECTIVE_TARGET_PID="$cpid"
+      SS_OUT="$(ss -H -tinp '( dport = :443 or dport = :2245 )' 2>/dev/null || true)"
+    else
+      MODE="container"
+      SS_OUT="$(nsenter -t "$cpid" -n ss -H -tin '( dport = :443 or dport = :2245 )' 2>/dev/null || true)"
+    fi
+    return 0
+  fi
+
+  if is_node_pid "$TARGET_PID"; then
+    target_ns="$(read_proc_netns "$TARGET_PID")"
+    if [[ -n "$self_ns" && -n "$target_ns" && "$self_ns" != "$target_ns" ]]; then
+      MODE="container"
+      SS_OUT="$(nsenter -t "$TARGET_PID" -n ss -H -tin '( dport = :443 or dport = :2245 )' 2>/dev/null || true)"
+    else
+      MODE="host"
+      EFFECTIVE_TARGET_PID="$TARGET_PID"
+      SS_OUT="$(ss -H -tinp '( dport = :443 or dport = :2245 )' 2>/dev/null || true)"
+    fi
+    return 0
+  fi
+
+  MODE="host"
+  EFFECTIVE_TARGET_PID=""
+  SS_OUT="$(ss -H -tinp '( dport = :443 or dport = :2245 )' 2>/dev/null || true)"
+}
+
 read_proc_stat_line() {
   awk '/^cpu / { print $2, $3, $4, $5, $6, $7, $8, $9; exit }' /proc/stat 2>/dev/null || true
 }
@@ -137,6 +199,7 @@ while (( STOP_REQUESTED == 0 )); do
 
   TS_ISO="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%dT%H:%M:%S%z")"
   MODE="host"
+  EFFECTIVE_TARGET_PID="$TARGET_PID"
   SS_OUT=""
 
   if [[ "$FORCE_MODE" == "container" ]]; then
@@ -149,27 +212,14 @@ while (( STOP_REQUESTED == 0 )); do
     MODE="host"
     SS_OUT="$(ss -H -tinp '( dport = :443 or dport = :2245 )' 2>/dev/null || ss -H -tin '( dport = :443 or dport = :2245 )' 2>/dev/null || true)"
   else
-    # Auto mode: prefer host BT Panel / PM2 Node process when alive on host; otherwise inspect container netns
-    if [[ -n "$TARGET_PID" ]] && [[ -d "/proc/$TARGET_PID" ]]; then
-      MODE="host"
-      SS_OUT="$(ss -H -tinp '( dport = :443 or dport = :2245 )' 2>/dev/null || true)"
-    else
-      CPID="$(detect_container_pid || true)"
-      if [[ -n "$CPID" ]]; then
-        MODE="container"
-        SS_OUT="$(nsenter -t "$CPID" -n ss -H -tin '( dport = :443 or dport = :2245 )' 2>/dev/null || true)"
-      else
-        MODE="host"
-        SS_OUT="$(ss -H -tinp '( dport = :443 or dport = :2245 )' 2>/dev/null || true)"
-      fi
-    fi
+    resolve_auto_target
   fi
 
   if [[ -n "$SS_OUT" ]]; then
     printf '%s\n' "$SS_OUT" | awk \
       -v ts="$TS_ISO" \
       -v mode="$MODE" \
-      -v target_pid="$TARGET_PID" \
+      -v target_pid="$EFFECTIVE_TARGET_PID" \
       -v p1="$PRIMARY_PORT" \
       -v p2="$SECONDARY_PORT" '
       function jstr(s) {

@@ -54,6 +54,13 @@ export class LockContentionError extends Error {
   }
 }
 
+export class AuthRequiredError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "AuthRequiredError";
+  }
+}
+
 export class DataDirLock {
   constructor(dataDir, { recorderId = "default", leaseTtlMs = 45_000, nowFn = () => Date.now() } = {}) {
     this.dataDir = path.resolve(dataDir);
@@ -516,6 +523,9 @@ export class LiveCollectorDaemon {
     liveReconnectMaxMs = 20_000,
     idleReconnectMaxMs = 60_000,
     lockLeaseTtlMs = 45_000,
+    authRequiredRetryDelayMs = 60_000,
+    noAlternateHostBaseDelayMs = 30_000,
+    noAlternateHostMaxDelayMs = 300_000,
     crashHook = null,
   }) {
     this.config = config;
@@ -526,6 +536,9 @@ export class LiveCollectorDaemon {
     this.liveAckTimeoutMs = liveAckTimeoutMs;
     this.liveReconnectMaxMs = liveReconnectMaxMs;
     this.idleReconnectMaxMs = idleReconnectMaxMs;
+    this.authRequiredRetryDelayMs = authRequiredRetryDelayMs;
+    this.noAlternateHostBaseDelayMs = noAlternateHostBaseDelayMs;
+    this.noAlternateHostMaxDelayMs = noAlternateHostMaxDelayMs;
 
     this.credManager = new CredentialManager({
       credentialsFile: config.credentialsFile,
@@ -653,6 +666,56 @@ export class LiveCollectorDaemon {
 
     this._opChain = Promise.resolve();
     this._sighupRegistered = false;
+    this._startupRecoveryPending = false;
+    this._startupRecoveryPromise = null;
+  }
+
+  _resolveWsCreds(candidateCreds = undefined) {
+    const creds = candidateCreds !== undefined ? candidateCreds : this.credManager.getEffectiveCreds();
+    if (!creds && !this.config.allowAnonymousFallback) {
+      throw new AuthRequiredError(
+        `Anonymous WebSocket fallback is disabled (ALLOW_ANONYMOUS_FALLBACK=false) and valid credentials are unavailable (auth_status=${this.credManager.authStatus}).`
+      );
+    }
+    return creds;
+  }
+
+  async _retryUnsubmittedSealedPrs({ skipDirs = new Set() } = {}) {
+    for (const item of this.recorder.findSealedUnsubmittedSessions()) {
+      if (skipDirs.has(path.resolve(item.sessionDir))) {
+        continue;
+      }
+      try {
+        await submitSessionPr(item.sessionDir, this.config, {
+          fetchImpl: this.fetchImpl,
+          forbiddenValues: [
+            ...this.credManager.getSecretsForRedaction(),
+            this.config.httpApi?.adminToken,
+          ],
+          logger: this.logger,
+        });
+      } catch (err) {
+        this.logger.warn("Startup PR retry deferred.", {
+          session_dir: item.meta.session_dir,
+          ...formatErrorDetails(err, this.credManager.getSecretsForRedaction()),
+        });
+      }
+    }
+  }
+
+  async _completeStartupRecovery(roomInfo) {
+    if (!this._startupRecoveryPending) return;
+    if (!this._startupRecoveryPromise) {
+      this._startupRecoveryPromise = (async () => {
+        const sealed = await this.recorder.recoverStaleUnsealedSessions(roomInfo, this.nowFn());
+        this._startupRecoveryPending = false;
+        const skipDirs = new Set((sealed || []).map((s) => path.resolve(s.sessionDir)));
+        await this._retryUnsubmittedSealedPrs({ skipDirs });
+      })().finally(() => {
+        this._startupRecoveryPromise = null;
+      });
+    }
+    return this._startupRecoveryPromise;
   }
 
   _ensureDiagnosticsStarted() {
@@ -726,6 +789,9 @@ export class LiveCollectorDaemon {
     }
 
     this.recorder.setRoomId(this.realRoomId);
+    if (this._startupRecoveryPending) {
+      await this._completeStartupRecovery(info);
+    }
     await this.recorder.handleRoomInfo(info, this.nowFn());
     this.writeHealthFile();
     if (prevPollErrors > 0 && (wakePrimaryOnRecovery || wakeSecondaryOnRecovery)) {
@@ -824,8 +890,9 @@ export class LiveCollectorDaemon {
   _computeReconnectDelayMs({ role, attempt, delayMsOverride = null, nowMs = this.nowFn() }) {
     if (delayMsOverride !== null) {
       const capMs = Math.max(0, Math.round(delayMsOverride));
+      const jitterBound = Math.min(1000, capMs);
       return {
-        delayMs: capMs + Math.floor(Math.random() * 1000),
+        delayMs: capMs + (jitterBound > 0 ? Math.floor(Math.random() * jitterBound) : 0),
         capMs,
         staggered: false,
       };
@@ -884,6 +951,7 @@ export class LiveCollectorDaemon {
       timer !== null &&
       meta !== null &&
       !meta.isRiskControl &&
+      !meta.isAuthBlocked &&
       !meta.isFastFailover &&
       meta.dueAtMs - now > 500;
 
@@ -1060,6 +1128,7 @@ export class LiveCollectorDaemon {
       scheduledAtMs: now,
       dueAtMs: now + delayMs,
       isRiskControl,
+      isAuthBlocked: reason === "auth_required",
       isFastFailover: false,
     };
 
@@ -1106,6 +1175,7 @@ export class LiveCollectorDaemon {
       scheduledAtMs: now,
       dueAtMs: now + delayMs,
       isRiskControl,
+      isAuthBlocked: reason === "auth_required",
       isFastFailover: false,
     };
 
@@ -1218,6 +1288,11 @@ export class LiveCollectorDaemon {
     addressOverride = null,
     ackTimeoutMsOverride = null,
   }) {
+    if (!effectiveCreds && !this.config.allowAnonymousFallback) {
+      throw new AuthRequiredError(
+        `Anonymous WebSocket fallback is disabled (ALLOW_ANONYMOUS_FALLBACK=false) and valid credentials are unavailable (auth_status=${this.credManager.authStatus}).`
+      );
+    }
     this._ensureDiagnosticsStarted();
 
     const danmuInfo = danmuInfoOverride || (await this._fetchFreshDanmuInfo(effectiveCreds)).danmuInfo;
@@ -1744,7 +1819,7 @@ export class LiveCollectorDaemon {
 
     try {
       let danmuInfo = null;
-      const effectiveCreds = this.credManager.getEffectiveCreds();
+      const effectiveCreds = this._resolveWsCreds();
       if (reuseBatch) {
         danmuInfo = reuseBatch.danmuInfo;
       } else {
@@ -1817,6 +1892,27 @@ export class LiveCollectorDaemon {
     } catch (err) {
       if (this.stopped || gen !== this.generationId) return null;
       this._primaryDanmuBatch = null;
+      if (err instanceof AuthRequiredError) {
+        this.primaryConnected = false;
+        this._syncConnectedFlag();
+        const now = this.nowFn();
+        if (!this.wsConnected) {
+          this.wsDisconnectedSinceMs ??= now;
+          this.recorder.recordConnectionGap("auth_required", now);
+        }
+        this.logger.error(
+          "Refusing anonymous WS reconnect because ALLOW_ANONYMOUS_FALLBACK=false; waiting for valid credentials.",
+          {
+            role: "primary",
+            generation_id: gen,
+            auth_status: this.credManager.authStatus,
+            retry_delay_ms: this.authRequiredRetryDelayMs,
+          }
+        );
+        this.writeHealthFile();
+        this._scheduleReconnect("auth_required", this.authRequiredRetryDelayMs);
+        return null;
+      }
       if (err instanceof BilibiliRiskControlError) {
         this.wbiKeys = null;
         const cooldownMs = (err.retryAfterSec || 240) * 1000;
@@ -1868,8 +1964,7 @@ export class LiveCollectorDaemon {
     this._closeSecondaryWs();
 
     try {
-      const creds =
-        effectiveCreds !== undefined ? effectiveCreds : this.credManager.getEffectiveCreds();
+      const creds = this._resolveWsCreds(effectiveCreds);
       const danmuInfo = reuseBatch
         ? reuseBatch.danmuInfo
         : reuseDanmuInfo || (await this._fetchFreshDanmuInfo(creds)).danmuInfo;
@@ -1888,13 +1983,24 @@ export class LiveCollectorDaemon {
       const chosenAddress = addressOverride || ranked[0] || null;
       if (!chosenAddress) {
         this._secondaryDanmuBatch = null;
+        this.secondaryConnected = false;
+        this._syncConnectedFlag();
+        const delayOverride = Math.min(
+          this.noAlternateHostMaxDelayMs,
+          this.noAlternateHostBaseDelayMs * Math.pow(2, Math.min(this.secondaryBackoffAttempt, 4))
+        );
         this.logger.info(
-          "Dual-WS secondary skipped: no alternate host available in getDanmuInfo host_list.",
+          "Dual-WS secondary deferred: no alternate host available in getDanmuInfo host_list; scheduling backoff recheck.",
           {
             generation_id: gen,
             primary_address: this.primaryAddress,
+            delay_ms: delayOverride,
+            attempt: this.secondaryBackoffAttempt + 1,
           }
         );
+        this._scheduleSecondaryReconnect("no_alternate_host", delayOverride, {
+          primary_address: this.primaryAddress,
+        });
         return null;
       }
 
@@ -1929,6 +2035,27 @@ export class LiveCollectorDaemon {
     } catch (err) {
       if (this.stopped || gen !== this.secondaryGenerationId) return null;
       this._secondaryDanmuBatch = null;
+      if (err instanceof AuthRequiredError) {
+        this.secondaryConnected = false;
+        this._syncConnectedFlag();
+        const now = this.nowFn();
+        if (!this.wsConnected) {
+          this.wsDisconnectedSinceMs ??= now;
+          this.recorder.recordConnectionGap("auth_required", now);
+        }
+        this.logger.error(
+          "Refusing anonymous secondary WS reconnect because ALLOW_ANONYMOUS_FALLBACK=false; waiting for valid credentials.",
+          {
+            role: "secondary",
+            generation_id: gen,
+            auth_status: this.credManager.authStatus,
+            retry_delay_ms: this.authRequiredRetryDelayMs,
+          }
+        );
+        this.writeHealthFile();
+        this._scheduleSecondaryReconnect("auth_required", this.authRequiredRetryDelayMs);
+        return null;
+      }
       if (err instanceof BilibiliRiskControlError) {
         this.wbiKeys = null;
         const cooldownMs = (err.retryAfterSec || 240) * 1000;
@@ -1982,7 +2109,19 @@ export class LiveCollectorDaemon {
     const oldAddr = this.primaryAddress;
     const oldTel = this.primaryTelemetry;
     const oldConnected = this.primaryConnected;
-    const credsToUse = candidateCreds !== undefined ? candidateCreds : this.credManager.getEffectiveCreds();
+    let credsToUse;
+    try {
+      credsToUse = this._resolveWsCreds(candidateCreds);
+    } catch (err) {
+      this.logger.error(
+        "Refusing WS hot swap without valid credentials because ALLOW_ANONYMOUS_FALLBACK=false.",
+        {
+          reason,
+          auth_status: this.credManager.authStatus,
+        }
+      );
+      return { ok: false, error: err.message };
+    }
 
     let danmuInfo;
     try {
@@ -2066,6 +2205,8 @@ export class LiveCollectorDaemon {
       oldWs._handoffActive = true;
     }
     candRes.keep._handoffActive = true;
+    const wasDisconnected = !this.wsConnected;
+    this._clearReconnectTimer();
     this.activeWs = candRes.keep;
     this.generationId = candGen;
     this.primaryConnected = true;
@@ -2073,9 +2214,13 @@ export class LiveCollectorDaemon {
     this.primaryTelemetry = candRes.telemetry;
     this._primaryDanmuBatch = null;
     this._syncConnectedFlag();
+    const nowReady = this.nowFn();
     this.wsDisconnectedSinceMs = null;
-    this.lastWsHeartbeatAtMs = Math.max(this.lastWsHeartbeatAtMs || 0, this.nowFn());
+    this.lastWsHeartbeatAtMs = Math.max(this.lastWsHeartbeatAtMs || 0, nowReady);
     this.backoffAttempt = 0;
+    if (wasDisconnected || !this.recorder.transportConnected) {
+      this.recorder.recordConnectionOpen(nowReady);
+    }
 
     // Brief overlap window while multiset dedup prevents loss or double-counting
     if (oldWs && this.handoffOverlapMs > 0) {
@@ -2176,6 +2321,9 @@ export class LiveCollectorDaemon {
       if (!this.config.autoConnect || !this.activeWs) {
         await this.credManager.commitCredentials(diskDoc, { navResult: check.nav });
         this.recorder.setAuthMode(this.credManager.getSafeSummary().auth_mode);
+        if (this.config.autoConnect) {
+          await this.connectOnce();
+        }
         return { ok: true, reloaded: true, swapped: false, auth: this.credManager.getSafeSummary() };
       }
       const swap = await this.hotSwapConnection({
@@ -2291,7 +2439,9 @@ export class LiveCollectorDaemon {
       }
 
       // First poll room + recover any unsealed sessions (including offline/new-stream ended while down!)
-      // and retry any sealed sessions missing PR receipt.
+      // and retry any sealed sessions missing PR receipt. If initial poll fails, defer recovery to the
+      // first successful verifyAndPollRoom() call.
+      this._startupRecoveryPending = true;
       let initialRoomInfo = null;
       try {
         initialRoomInfo = await fetchRoomInfo(this.config.roomId, {
@@ -2301,12 +2451,25 @@ export class LiveCollectorDaemon {
         });
         this.lastRoomInfo = initialRoomInfo;
         this.realRoomId = initialRoomInfo.room_id || this.config.roomId;
-        if (this.config.streamerUidMode === "auto" && initialRoomInfo.uid) {
-          this.resolvedStreamerUid = initialRoomInfo.uid;
-          this.recorder.setStreamerUid(initialRoomInfo.uid);
+        if (this.config.streamerUidMode === "auto") {
+          if (!this.resolvedStreamerUid && initialRoomInfo.uid) {
+            this.resolvedStreamerUid = initialRoomInfo.uid;
+            this.recorder.setStreamerUid(initialRoomInfo.uid);
+          } else if (
+            this.resolvedStreamerUid &&
+            String(this.resolvedStreamerUid) !== String(initialRoomInfo.uid)
+          ) {
+            throw new Error(
+              `Room ${this.realRoomId} owner changed from ${this.resolvedStreamerUid} to ${initialRoomInfo.uid}`
+            );
+          }
+        } else if (String(initialRoomInfo.uid) !== String(this.config.streamerUid)) {
+          throw new Error(
+            `Streamer UID mismatch for room ${this.realRoomId}: expected ${this.config.streamerUid}, got ${initialRoomInfo.uid}`
+          );
         }
         this.recorder.setRoomId(this.realRoomId);
-        await this.recorder.recoverStaleUnsealedSessions(initialRoomInfo, this.nowFn());
+        await this._completeStartupRecovery(initialRoomInfo);
       } catch (err) {
         this.logger.warn(
           "Initial room probe / unsealed recovery warning; continuing startup.",
@@ -2314,22 +2477,8 @@ export class LiveCollectorDaemon {
         );
       }
 
-      for (const item of this.recorder.findSealedUnsubmittedSessions()) {
-        try {
-          await submitSessionPr(item.sessionDir, this.config, {
-            fetchImpl: this.fetchImpl,
-            forbiddenValues: [
-              ...this.credManager.getSecretsForRedaction(),
-              this.config.httpApi?.adminToken,
-            ],
-            logger: this.logger,
-          });
-        } catch (err) {
-          this.logger.warn("Startup PR retry deferred.", {
-            session_dir: item.meta.session_dir,
-            ...formatErrorDetails(err, this.credManager.getSecretsForRedaction()),
-          });
-        }
+      if (this._startupRecoveryPending) {
+        await this._retryUnsubmittedSealedPrs();
       }
 
       if (this.adminServer) {

@@ -9,7 +9,7 @@ import {
   MAX_DECOMPRESSED_BYTES,
   listGitChangedEntries,
   validateCaptureBundle,
-} from "../data-repo-template/scripts/validate-pr.mjs";
+} from "./fixtures/data-repo/scripts/validate-pr.mjs";
 import { loadCollectorConfig } from "../src/config.mjs";
 import {
   PrBranchConflictError,
@@ -66,6 +66,7 @@ function makeGitHubDataMock({
   existingTree = [],
   compareFiles = [],
   compareStatus = "ahead",
+  compareStatusCode = 200,
   mergeUpstreamStatus = 200,
   failOnBlobIdx = -1,
   createPrStatus = 201,
@@ -103,6 +104,11 @@ function makeGitHubDataMock({
       return new Response(JSON.stringify({ sha: "fork_head_sha_1", tree: { sha: "fork_tree_sha_1" } }), { status: 200 });
     }
     if (url.includes("/compare/")) {
+      if (compareStatusCode !== 200) {
+        return new Response(JSON.stringify({ message: "Compare API unavailable" }), {
+          status: compareStatusCode,
+        });
+      }
       return new Response(JSON.stringify({ status: compareStatus, files: compareFiles }), { status: 200 });
     }
     if (url.includes("/git/trees/fork_tree_sha_1")) {
@@ -253,6 +259,56 @@ test("preparePrBundle & submitSessionPr use Git Data API atomic single commit, s
       () => submitSessionPr(sessDir, cfg, { fetchImpl: mPr403.mockFetch, logger: { info() {}, warn() {}, error() {} } }),
       /HTTP 403.*Resource not accessible by personal access token.*public_repo/
     );
+
+    // 8. P2-4: Diverged branch with ONLY capture-prefix files and identical blob SHAs reuses branch & opens PR
+    const mDivergedIdent = makeGitHubDataMock({
+      branchExists: true,
+      compareStatus: "diverged",
+      compareFiles: [{ filename: `${bundle.uploadPrefix}/session_meta.json` }],
+      existingTree: bundle.files.map((f) => ({ path: f.repoPath, sha: f.gitBlobSha })),
+    });
+    const divPrRes = await submitSessionPr(sessDir, cfg, {
+      fetchImpl: mDivergedIdent.mockFetch,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    assert.equal(divPrRes.pr_number, 42);
+    assert.equal(mDivergedIdent.apiCalls.filter((c) => c.url.endsWith("/git/commits")).length, 0);
+
+    // 9. P2-4: Diverged branch with non-matching blob SHAs rejects with PrBranchConflictError
+    const mDivergedDiff = makeGitHubDataMock({
+      branchExists: true,
+      compareStatus: "diverged",
+      compareFiles: [{ filename: `${bundle.uploadPrefix}/session_meta.json` }],
+      existingTree: bundle.files.map((f) => ({ path: f.repoPath, sha: "stale_sha_000" })),
+    });
+    await assert.rejects(
+      () => submitSessionPr(sessDir, cfg, { fetchImpl: mDivergedDiff.mockFetch, logger: { info() {}, warn() {}, error() {} } }),
+      PrBranchConflictError
+    );
+
+    // 10. P2-4: Diverged branch with foreign file outside capture prefix rejects with PrBranchConflictError
+    const mDivergedForeign = makeGitHubDataMock({
+      branchExists: true,
+      compareStatus: "diverged",
+      compareFiles: [{ filename: "README.md" }],
+      existingTree: bundle.files.map((f) => ({ path: f.repoPath, sha: f.gitBlobSha })),
+    });
+    await assert.rejects(
+      () => submitSessionPr(sessDir, cfg, { fetchImpl: mDivergedForeign.mockFetch, logger: { info() {}, warn() {}, error() {} } }),
+      PrBranchConflictError
+    );
+
+    // 11. P2-5: Compare endpoint failure fails closed with retryable Error (no blobs/commits/PRs)
+    const mCompareErr = makeGitHubDataMock({
+      branchExists: true,
+      compareStatusCode: 500,
+    });
+    await assert.rejects(
+      () => submitSessionPr(sessDir, cfg, { fetchImpl: mCompareErr.mockFetch, logger: { info() {}, warn() {}, error() {} } }),
+      (err) => !(err instanceof PrBranchConflictError) && /Failed comparing fork branch.*HTTP 500/.test(err.message)
+    );
+    assert.equal(mCompareErr.apiCalls.some((c) => c.url.endsWith("/git/blobs")), false);
+    assert.equal(mCompareErr.apiCalls.some((c) => c.url.endsWith("/pulls") && c.method === "POST"), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -260,7 +316,7 @@ test("preparePrBundle & submitSessionPr use Git Data API atomic single commit, s
 
 test("validate-pr.yml enforces hardened pull_request_target CI and validate-pr.mjs enforces merge-base, 100644, bounded gunzip, and strict row schemas", async () => {
   const wfText = fs.readFileSync(
-    path.resolve("data-repo-template/.github/workflows/validate-pr.yml"),
+    new URL("./fixtures/data-repo/.github/workflows/validate-pr.yml", import.meta.url),
     "utf8"
   );
   assert.match(wfText, /pull_request_target:/);

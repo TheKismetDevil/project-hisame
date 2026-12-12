@@ -61,8 +61,7 @@ GITHUB_FORK_REPO=<your-github-username>/project-hisame-assets
 GITHUB_TOKEN=<your_classic_public_repo_pat>
 ```
 
-> **Docker Compose 用户注意**：[`docker-compose.yml`](./docker-compose.yml) 将宿主机 `./data` 与 `./credentials` 分别挂载到容器 `/app/data` 和 `/app/credentials`，若用 Docker 启动请把 `.env` 中的路径改为：
-> `DATA_DIR=/app/data`、`CREDENTIALS_FILE=/app/credentials/credentials.json`。
+> **Docker Compose 用户注意**：[`docker-compose.yml`](./docker-compose.yml) 将宿主机 `./data` 与 `./credentials` 分别挂载到容器 `/app/data` 和 `/app/credentials`，而容器工作目录本身就是 `/app`。因此 `.env` 保持默认的相对路径 `DATA_DIR=./data` 与 `CREDENTIALS_FILE=./credentials/credentials.json` 即可同时兼容宿主机命令（如第 4 步 `import-credentials.mjs`）与容器运行；若你主动将 `.env` 改成了容器绝对路径 `/app/credentials/credentials.json`，在宿主机导入 Cookie 时必须显式追加 `--out ./credentials/credentials.json`。
 
 ### 第 4 步：导入 B 站小号 Cookie
 
@@ -164,12 +163,12 @@ curl -sS http://127.0.0.1:19074/health  # 本地健康检查（-sS 会真实暴�
 3. **导入 B 站小号 Cookie**（若当前目录尚未导入，执行第 4 步 `import-credentials.mjs`）。
 4. **启动测试**：
    - Node 直接运行：`npm start`
-   - Docker Compose 运行（`.env` 中使用容器内路径 `DATA_DIR=/app/data` 与 `CREDENTIALS_FILE=/app/credentials/credentials.json`）：`docker compose up -d --build && docker compose logs -f`
+   - Docker Compose 运行（[`docker-compose.yml`](./docker-compose.yml) 默认挂载 `./data:/app/data` 与 `./credentials:/app/credentials`；建议复制一份独立测试目录后保持 `DATA_DIR=./data` 与 `CREDENTIALS_FILE=./credentials/credentials.json`，或同步修改 Compose 挂载源为 `./data-test:/app/data`）：`docker compose up -d --build && docker compose logs -f`
 5. **检查采集产物**：
    - 日志应出现 `"Bilibili startup auth verified."`、`"[TEST MODE] STREAMER_UID=auto locked onto room streamer."`、`"Started new live capture session."` 与 `"WebSocket room welcome accepted."`。
    - 检查 `data-test/sessions/YYYY-MM/YYYYMMDD-HHMM/` 下的 `raw_events.jsonl`、`laplace_events.jsonl`（确认 `is_anon: false` 且 `uid` 为正整数）、`online_series.jsonl`、`session_meta.json` 以及 `data-test/health.json`。
    - 按 `Ctrl+C`（或 `docker compose stop`）后，因 `SEAL_ON_EXIT=true`，会自动生成 `.jsonl.gz` 与 `seal_manifest`。
-6. **切回正式配置**：将 `.env` 改回 `ROOM_ID=1907445415`、`STREAMER_UID=3707022289668908`、`RECORDER_ID=<your-node-id>`、`DATA_DIR=./data`（Docker 用 `/app/data`）、`SEAL_ON_EXIT=false`、`GITHUB_PR_ENABLED=true`，并清理 `data-test/`。
+6. **切回正式配置**：将 `.env` 改回 `ROOM_ID=1907445415`、`STREAMER_UID=3707022289668908`、`RECORDER_ID=<your-node-id>`、`DATA_DIR=./data`、`SEAL_ON_EXIT=false`、`GITHUB_PR_ENABLED=true`，并清理 `data-test/`。
 
 > [!WARNING]
 > **若在同一台已跑正式服的 VPS 上再开一个独立测试目录做压测，务必注意 3 点防撞车**：

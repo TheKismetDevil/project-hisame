@@ -210,4 +210,20 @@ test("import-credentials parses browser Cookie headers & Netscape cookies.txt an
   assert.equal(redacted.includes("my_csrf"), false);
   assert.equal(redacted.includes("ws_key"), false);
   assert.equal(redacted.includes("ghp_1234567890abcdef1234"), false);
+
+  // P2-7: #HttpOnly_ records in Netscape cookies.txt must be parsed, while plain # comments stay skipped
+  const netscapeHttpOnly = [
+    "# Netscape HTTP Cookie File",
+    "# .bilibili.com\tTRUE\t/\tTRUE\t1900000000\tSESSDATA\tignored_comment_value",
+    "#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t1900000000\tSESSDATA\thttp_only_sess_123",
+    ".bilibili.com\tTRUE\t/\tFALSE\t1900000000\tbili_jct\thttp_only_jct_456",
+    ".bilibili.com\tTRUE\t/\tFALSE\t1900000000\tDedeUserID\t818181",
+    "#HttpOnly_.bilibili.com\tTRUE\t/\tFALSE\t1900000000\tbuvid3\thttp_only_buvid_789",
+  ].join("\n");
+  const parsedHttpOnly = parseNetscapeCookiesTxt(netscapeHttpOnly);
+  assert.equal(parsedHttpOnly.SESSDATA, "http_only_sess_123");
+  assert.equal(parsedHttpOnly.buvid3, "http_only_buvid_789");
+  const credsHttpOnly = buildCredentialsFromInput({ cookiesTxt: netscapeHttpOnly });
+  assert.equal(credsHttpOnly.SESSDATA, "http_only_sess_123");
+  assert.equal(credsHttpOnly.DedeUserID, "818181");
 });

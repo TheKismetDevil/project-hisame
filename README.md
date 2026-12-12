@@ -61,7 +61,7 @@ GITHUB_FORK_REPO=<your-github-username>/project-hisame-assets
 GITHUB_TOKEN=<your_classic_public_repo_pat>
 ```
 
-> **Docker Compose note**: [`docker-compose.yml`](./docker-compose.yml) mounts `./data` -> `/app/data` and `./credentials` -> `/app/credentials`. Inside Docker, update `.env` to `DATA_DIR=/app/data` and `CREDENTIALS_FILE=/app/credentials/credentials.json`.
+> **Docker Compose note**: [`docker-compose.yml`](./docker-compose.yml) mounts `./data` -> `/app/data` and `./credentials` -> `/app/credentials`, and the container runs with `WORKDIR /app`. Keep the default relative paths `DATA_DIR=./data` and `CREDENTIALS_FILE=./credentials/credentials.json` in `.env` so both host commands (such as `import-credentials.mjs` in Step 4) and the Docker container write to the same directories. If you customize `CREDENTIALS_FILE` to a container-only path like `/app/credentials/credentials.json`, pass `--out ./credentials/credentials.json` when running `import-credentials.mjs` on the host.
 
 ### Step 4: Import Your Bilibili Alt-Account Cookie
 
@@ -161,12 +161,12 @@ Verify the full capture and sealing flow against any currently-live Bilibili roo
 3. **Import alt-account cookies** (if not already done in Step 4 above).
 4. **Start the test run**:
    - Directly with Node 24: `npm start`
-   - With Docker Compose (set container paths `DATA_DIR=/app/data` and `CREDENTIALS_FILE=/app/credentials/credentials.json` in `.env`): `docker compose up -d --build && docker compose logs -f`
+   - With Docker Compose ([`docker-compose.yml`](./docker-compose.yml) mounts `./data:/app/data` and `./credentials:/app/credentials`; use a separate test folder with `DATA_DIR=./data` and `CREDENTIALS_FILE=./credentials/credentials.json`, or update the Compose volume mount to `./data-test:/app/data`): `docker compose up -d --build && docker compose logs -f`
 5. **Verify healthy capture output**:
    - Logs confirm `"Bilibili startup auth verified."`, `"[TEST MODE] STREAMER_UID=auto locked onto room streamer."`, `"Started new live capture session."`, and `"WebSocket room welcome accepted."`.
    - Inspect `data-test/sessions/YYYY-MM/YYYYMMDD-HHMM/` (`raw_events.jsonl`, `laplace_events.jsonl` with `is_anon: false` and positive `uid`, `online_series.jsonl`, `session_meta.json`) and `data-test/health.json`.
    - Press `Ctrl+C` (or `docker compose stop`) to auto-seal `.jsonl.gz` files and `seal_manifest`.
-6. **Switch back to production**: Restore `ROOM_ID=1907445415`, `STREAMER_UID=3707022289668908`, `RECORDER_ID=<your-node-id>`, `DATA_DIR=./data` (`/app/data` in Docker), `SEAL_ON_EXIT=false`, `GITHUB_PR_ENABLED=true`, and delete `data-test/`.
+6. **Switch back to production**: Restore `ROOM_ID=1907445415`, `STREAMER_UID=3707022289668908`, `RECORDER_ID=<your-node-id>`, `DATA_DIR=./data`, `SEAL_ON_EXIT=false`, `GITHUB_PR_ENABLED=true`, and delete `data-test/`.
 
 > [!WARNING]
 > **Running a separate test directory alongside production on the same VPS**:

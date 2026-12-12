@@ -298,39 +298,71 @@ export async function submitSessionPr(
       gh.token,
       { fetchImpl }
     );
-    if (cmpRes.ok) {
-      if (cmpRes.json?.status === "diverged" || cmpRes.json?.status === "behind") {
-        throw new PrBranchConflictError(
-          `Existing fork branch ${bundle.branchName} (${parentSha}) diverged/fell behind ${baseSha}; refusing force push.`
-        );
-      }
-      const changedFiles = Array.isArray(cmpRes.json?.files) ? cmpRes.json.files : [];
-      const foreignFiles = changedFiles.filter(
-        (f) => !String(f.filename || "").startsWith(`${bundle.uploadPrefix}/`)
+    if (!cmpRes.ok || !Array.isArray(cmpRes.json?.files)) {
+      throw new Error(
+        `Failed comparing fork branch ${bundle.branchName} (${parentSha}) against upstream ${baseSha}: HTTP ${cmpRes.status}${formatGithubApiError(cmpRes)}`
       );
-      if (foreignFiles.length > 0) {
-        throw new PrBranchConflictError(
-          `Existing fork branch ${bundle.branchName} modified files outside ${bundle.uploadPrefix}/ (${foreignFiles.map((f) => f.filename).join(", ")}); refusing overwrite.`
-        );
-      }
     }
 
-    // Check exact git blob SHAs on existing branch to skip redundant commit on identical retry
+    const changedFiles = cmpRes.json.files;
+    if (changedFiles.length >= 300) {
+      throw new PrBranchConflictError(
+        `Existing fork branch ${bundle.branchName} (${parentSha}) compare diff exceeds 300 files against ${baseSha}; refusing force push.`
+      );
+    }
+    const foreignFiles = changedFiles.filter(
+      (f) => !String(f.filename || "").startsWith(`${bundle.uploadPrefix}/`)
+    );
+    if (foreignFiles.length > 0) {
+      throw new PrBranchConflictError(
+        `Existing fork branch ${bundle.branchName} modified files outside ${bundle.uploadPrefix}/ (${foreignFiles.map((f) => f.filename).join(", ")}); refusing overwrite.`
+      );
+    }
+
+    // Check exact git blob SHAs on existing branch to verify content identity and skip redundant commit on retry
     const treeRes = await githubJson(
       `${apiBase}/repos/${fork}/git/trees/${parentTreeSha}?recursive=1`,
       gh.token,
       { fetchImpl }
     );
-    if (treeRes.ok && Array.isArray(treeRes.json?.tree)) {
-      const existingByPath = new Map(treeRes.json.tree.map((item) => [item.path, item.sha]));
-      const allIdentical = bundle.files.every((f) => existingByPath.get(f.repoPath) === f.gitBlobSha);
-      if (allIdentical) {
+    if (!treeRes.ok || !Array.isArray(treeRes.json?.tree)) {
+      throw new Error(
+        `Failed fetching git tree ${parentTreeSha} for fork branch ${bundle.branchName}: HTTP ${treeRes.status}${formatGithubApiError(treeRes)}`
+      );
+    }
+
+    const existingByPath = new Map(treeRes.json.tree.map((item) => [item.path, item.sha]));
+    const allIdentical =
+      !treeRes.json.truncated &&
+      bundle.files.every((f) => existingByPath.get(f.repoPath) === f.gitBlobSha);
+
+    const cmpStatus = cmpRes.json?.status;
+    if (cmpStatus === "behind") {
+      throw new PrBranchConflictError(
+        `Existing fork branch ${bundle.branchName} (${parentSha}) fell behind ${baseSha}; refusing force push.`
+      );
+    }
+    if (cmpStatus === "diverged") {
+      if (allIdentical && changedFiles.length > 0) {
         skipCommit = true;
-        logger?.info("Existing fork branch already contains identical capture blobs; skipping commit creation.", {
-          branch: bundle.branchName,
-          head_sha: parentSha,
-        });
+        logger?.info(
+          "Existing diverged fork branch contains identical capture blobs with no foreign edits; reusing branch for PR submission.",
+          {
+            branch: bundle.branchName,
+            head_sha: parentSha,
+          }
+        );
+      } else {
+        throw new PrBranchConflictError(
+          `Existing fork branch ${bundle.branchName} (${parentSha}) diverged from ${baseSha} with non-matching contents; refusing force push.`
+        );
       }
+    } else if (allIdentical) {
+      skipCommit = true;
+      logger?.info("Existing fork branch already contains identical capture blobs; skipping commit creation.", {
+        branch: bundle.branchName,
+        head_sha: parentSha,
+      });
     }
   } else if (existingBranchRes.status !== 404) {
     throw new Error(
